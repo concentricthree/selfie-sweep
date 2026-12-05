@@ -313,10 +313,14 @@ jobs:
                       openSelected();
                   } catch(Exception ex){state("Camera enumeration failed");log(ex.toString());}
               }
+              @android.annotation.TargetApi(31)
+              private void closeExtension(CameraExtensionSession s){
+                  try{s.close();}catch(CameraAccessException|RuntimeException ex){log("extension close failed: "+ex);}
+              }
               private void closeCamera(){
                   generation++; busy=false; clearRaw();
                   if(take!=null) take.setEnabled(false);
-                  if(Build.VERSION.SDK_INT>=31 && extensionSession!=null){extensionSession.close();extensionSession=null;}
+                  if(Build.VERSION.SDK_INT>=31 && extensionSession!=null){closeExtension(extensionSession);extensionSession=null;}
                   if(session!=null){session.close();session=null;}
                   if(device!=null){device.close();device=null;}
                   if(reader!=null){reader.close();reader=null;}
@@ -411,7 +415,7 @@ jobs:
               private void configureExtension(Mode selected,int token,CameraDevice current,OutputConfiguration p,OutputConfiguration j) throws CameraAccessException {
                   ExtensionSessionConfiguration config=new ExtensionSessionConfiguration(selected.extension,Arrays.asList(p,j),command->main.post(command),new CameraExtensionSession.StateCallback(){
                       @Override public void onConfigured(CameraExtensionSession s) {
-                          if(token!=generation){s.close();return;}
+                          if(token!=generation){closeExtension(s);return;}
                           extensionSession=s;
                           try {
                               CaptureRequest.Builder b=current.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
@@ -422,7 +426,7 @@ jobs:
                           }catch(Exception ex){failure("Extension preview failed: "+ex);}
                       }
                       @Override public void onConfigureFailed(CameraExtensionSession s) {
-                          s.close();if(token==generation)failure("Extension session unavailable");
+                          closeExtension(s);if(token==generation)failure("Extension session unavailable");
                       }
                   });
                   current.createExtensionSession(config);
