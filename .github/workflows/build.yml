@@ -29,6 +29,158 @@ jobs:
               raise SystemExit('Missing Android project')
           print('Complete source verified and extracted.')
           PYTHON
+      - name: Apply Selfie Sweep v0.2 capture and alignment improvements
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          root = Path('selfie-sweep-build')
+          src = root / 'app/src/main/java/com/selfiesweep/camera'
+          def edit(path, old, new):
+              s = path.read_text()
+              if s.count(old) != 1:
+                  raise SystemExit(f'Unexpected source in {path}: {old[:80]}')
+              path.write_text(s.replace(old, new, 1))
+          tracker = src / 'SweepTracker.kt'
+          s = tracker.read_text()
+          start = s.index('class SweepTracker(')
+          end = s.index('    companion object {', start)
+          tracker.write_text(s[:start] + '''class SweepTracker(private val angle: Double = 16.0) {
+              enum class Direction(val sign: Int) { LEFT(-1), RIGHT(1) }
+              data class Guidance(val offset: Double, val progress: Float, val ready: Boolean, val message: String)
+              private var reference: Pose? = null
+              private var direction = Direction.LEFT
+              private var fired = false
+
+              fun begin(pose: Pose) { reference = pose; fired = false }
+              fun aim(side: Direction) { direction = side; fired = false }
+              @Suppress("UNUSED_PARAMETER")
+              fun update(pose: Pose, nowMs: Long): Guidance {
+                  val origin = reference ?: return Guidance(0.0, 0f, false, "Hold upright")
+                  val offset = delta(pose.heading, origin.heading)
+                  val distance = offset * direction.sign
+                  val progress = (distance / angle).coerceIn(0.0, 1.0).toFloat()
+                  val level = abs(pose.elevation - origin.elevation) <= 18 && abs(delta(pose.tilt, origin.tilt)) <= 18
+                  val ready = !fired && level && distance in angle..(angle + 20.0)
+                  if (ready) fired = true
+                  val side = direction.name.lowercase()
+                  val message = when {
+                      fired -> "Capturing $side…"
+                      !level -> "Keep the phone upright"
+                      distance > angle + 20.0 -> "Turn back a little"
+                      else -> "Sweep $side"
+                  }
+                  return Guidance(offset, progress, ready, message)
+              }
+          ''' + s[end:])
+          activity = src / 'MainActivity.kt'
+          edit(activity, 'State.LEFT->"Slowly turn left"', 'State.LEFT->"Sweep left"')
+          edit(activity, 'State.RIGHT->"Slowly turn right"', 'State.RIGHT->"Sweep right"')
+          edit(activity, 'Rotate the phone gently in place. Keep your arms steady.', 'Turn the phone in place. Pause briefly when it captures.')
+          edit(activity, 'change(next)\n        val metadata', 'change(next)\n        if (next != State.CENTER) root.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)\n        val metadata')
+          edit(activity, 'root.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)\n                when(next)', 'if (next == State.CENTER) root.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)\n                when(next)')
+          stitch = src / 'Stitcher.kt'
+          edit(stitch, 'ORB.create(6000)', 'ORB.create(8000)')
+          edit(stitch, '.75f * a[1].distance', '.80f * a[1].distance')
+          edit(stitch, 'require(pairs.size >= 24)', 'require(pairs.size >= 16)')
+          s = stitch.read_text()
+          start = s.index('            val inliers = m.keep(Mat())')
+          end = s.index('        } finally { matches', start)
+          stitch.write_text(s[:start] + '''            val sx = c.cols() / w; val sy = c.rows() / h
+                      val down = m.keep(Mat.eye(3, 3, CvType.CV_64F)); down.put(0,0,sx); down.put(1,1,sy)
+                      val up = m.keep(Mat.eye(3, 3, CvType.CV_64F)); up.put(0,0,1.0/sx); up.put(1,1,1.0/sy)
+                      val empty = m.keep(Mat())
+                      val points = m.keep(MatOfPoint2f(Point(0.0,0.0), Point(w,0.0), Point(w,h), Point(0.0,h), Point(w/2,h/2)))
+                      fun supported(flags: Mat, projective: Boolean): Boolean {
+                          if (flags.total().toInt() != pairs.size) return false
+                          val bits = ByteArray(pairs.size); flags.get(0,0,bits)
+                          val good = pairs.indices.filter { bits[it].toInt()!=0 }.map { cp[pairs[it].trainIdx].pt }
+                          if (good.size < (if(projective) 18 else 12) || good.size.toDouble()/pairs.size < (if(projective) .35 else .32)) return false
+                          val dx = (good.maxOf { it.x } - good.minOf { it.x }) / c.cols()
+                          val dy = (good.maxOf { it.y } - good.minOf { it.y }) / c.rows()
+                          return if (projective) dx >= .13 && dy >= .18 else max(dx,dy) >= .055
+                      }
+                      fun validate(hs: Mat): Alignment? {
+                          if (hs.empty()) return null
+                          val tmp = m.keep(Mat()); val full = m.keep(Mat())
+                          Core.gemm(hs, down, 1.0, empty, 0.0, tmp); Core.gemm(up,tmp,1.0,empty,0.0,full)
+                          val projected = m.keep(MatOfPoint2f()); Core.perspectiveTransform(points,projected,full)
+                          val p = projected.toArray()
+                          if (p.size!=5 || p.any { !it.x.isFinite() || !it.y.isFinite() }) return null
+                          val shift = p[4].x - w/2
+                          val crosses = (0..3).map { i ->
+                              val a=p[i]; val b=p[(i+1)%4]; val d=p[(i+2)%4]
+                              (b.x-a.x)*(d.y-b.y)-(b.y-a.y)*(d.x-b.x)
+                          }
+                          if (!crosses.all { it>0.0 } || abs(shift) !in (w*.065)..(w*.85) || abs(p[4].y-h/2)>=h*.22 ||
+                              p.take(4).any { it.x !in (-w)..(2*w) || it.y !in (-h)..(2*h) }) return null
+                          return Alignment(outer.keep(full.clone()),shift)
+                      }
+                      // Wide distributions can support projective alignment. Clustered features cannot
+                      // safely constrain eight degrees of freedom, so use a bounded similarity transform.
+                      val inliers = m.keep(Mat())
+                      val hs = m.keep(Calib3d.findHomography(src,dst,Calib3d.RANSAC,3.0,inliers,4000,.995))
+                      var best = if (!hs.empty() && supported(inliers,true)) validate(hs) else null
+                      if (best == null) {
+                          val affineFlags = m.keep(Mat())
+                          val affine = m.keep(Calib3d.estimateAffinePartial2D(src,dst,affineFlags,Calib3d.RANSAC,4.0,4000L,.995,10L))
+                          if (!affine.empty() && supported(affineFlags,false)) {
+                              val a=affine.get(0,0)[0]; val b=affine.get(1,0)[0]
+                              val magnification=hypot(a,b); val degrees=Math.toDegrees(atan2(b,a))
+                              if (magnification in .80..1.25 && abs(degrees)<=18.0) {
+                                  val constrained=m.keep(Mat.eye(3,3,CvType.CV_64F))
+                                  for (row in 0..1) for (col in 0..2) constrained.put(row,col,affine.get(row,col)[0])
+                                  best=validate(constrained)
+                              }
+                          }
+                      }
+                      best ?: error("Could not reliably align this background. Try a sweep with more visible scenery.")
+          ''' + s[end:])
+          edit(stitch, 'for (percent in 100 downTo 75)', 'for (percent in 100 downTo 65)')
+          edit(stitch, 'if (w-l < w*.10 || r-(2*w-1)<w*.10)', 'if (w-l < w*.055 || r-(2*w-1)<w*.055)')
+          gradle = root / 'app/build.gradle.kts'
+          edit(gradle, 'versionCode = 1', 'versionCode = 2')
+          edit(gradle, 'versionName = "0.1.0-alpha"', 'versionName = "0.2.0-alpha"')
+          test = root / 'app/src/test/java/com/selfiesweep/camera/SweepTrackerTest.kt'
+          test.write_text('''package com.selfiesweep.camera
+          import org.junit.Assert.*
+          import org.junit.Test
+          class SweepTrackerTest {
+              private fun p(h:Double,e:Double=0.0,t:Double=0.0)=Pose(h,e,t)
+              @Test fun wrapAround() { assertEquals(-22.0,SweepTracker.delta(168.0,-170.0),.001); assertEquals(22.0,SweepTracker.delta(-168.0,170.0),.001) }
+              @Test fun fastLeftThenRight() {
+                  val s=SweepTracker(); s.begin(p(0.0)); s.aim(SweepTracker.Direction.LEFT)
+                  assertFalse(s.update(p(-8.0),100).ready)
+                  assertTrue(s.update(p(-17.0),160).ready)
+                  assertFalse(s.update(p(-25.0),190).ready)
+                  s.aim(SweepTracker.Direction.RIGHT)
+                  assertFalse(s.update(p(-10.0),250).ready)
+                  assertFalse(s.update(p(7.0),300).ready)
+                  assertTrue(s.update(p(22.0),360).ready)
+                  assertFalse(s.update(p(24.0),400).ready)
+              }
+              @Test fun forgivingAngleAndTilt() {
+                  val s=SweepTracker(); s.begin(p(0.0)); s.aim(SweepTracker.Direction.LEFT)
+                  assertTrue(s.update(p(-30.0,12.0,13.0),100).ready)
+              }
+              @Test fun rejectsWrongSideAndExcessiveTilt() {
+                  val s=SweepTracker(); s.begin(p(0.0)); s.aim(SweepTracker.Direction.LEFT)
+                  assertFalse(s.update(p(22.0),100).ready)
+                  assertFalse(s.update(p(-22.0,21.0),200).ready)
+                  assertFalse(s.update(p(-45.0),300).ready)
+                  assertTrue(s.update(p(-25.0),400).ready)
+              }
+              @Test fun resetsForNewCapture() {
+                  val s=SweepTracker(); s.begin(p(170.0)); s.aim(SweepTracker.Direction.RIGHT)
+                  assertTrue(s.update(p(-170.0),100).ready)
+                  s.begin(p(0.0)); s.aim(SweepTracker.Direction.LEFT)
+                  assertTrue(s.update(p(-20.0),200).ready)
+              }
+          }
+          ''')
+          print('Selfie Sweep v0.2 source and regression tests prepared.')
+          PYTHON
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
