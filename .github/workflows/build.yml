@@ -362,7 +362,7 @@ jobs:
           edit(s,'require(pairs.size >= 16)','log("$featureMode matches=${pairs.size}"); require(pairs.size >= 16)')
           edit(s,'if (good.size < (if(projective) 18 else 12)','log("$featureMode projective=$projective inliers=${good.size}/${pairs.size}"); if (good.size < (if(projective) 18 else 12)')
           edit(s,'return if (projective) dx >= .13 && dy >= .18 else max(dx,dy) >= .055','log("inlier spread x=$dx y=$dy"); return if (projective) dx >= .13 && dy >= .18 else max(dx,dy) >= .055')
-          edit(s,'val shift = p[4].x - w/2','val shift = p[4].x - w/2\n                  log("projected shift=$shift vertical=${p[4].y-h/2} corners=${p.take(4)}")')
+          edit(s,'val shift = p[4].x - w/2','val shift = p[4].x - w/2\n                log("projected shift=$shift vertical=${p[4].y-h/2} corners=${p.take(4)}")')
           edit(s,'    fun stitch(centreFile: File, firstFile: File, secondFile: File): Bitmap','''    private data class Candidate(val file:File,val alignment:Alignment,val sharpness:Double)
               private fun sharpness(image:Mat):Double = Mats().use { m ->
                   val gray=m.keep(Mat()); val small=m.keep(Mat())
