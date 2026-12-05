@@ -652,6 +652,107 @@ jobs:
           ''')
           print('V0.4 continuous sweep and feathered alignment prepared')
           PYTHON
+      - name: Apply v0.4.1 low-light motion guidance and ECC fallback
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          root=Path('selfie-sweep-build')
+          src=root/'app/src/main/java/com/selfiesweep/camera'
+          def edit(p,old,new):
+              s=p.read_text()
+              if s.count(old)!=1: raise SystemExit(f'Unexpected source {p.name}: {old[:120]} count={s.count(old)}')
+              p.write_text(s.replace(old,new,1))
+          t=src/'GuidedSweep.kt'
+          edit(t,'    var checkpoint=0','''    var speedLimit=38.0
+                  private set
+              fun setExposure(seconds:Double?) {
+                  speedLimit=if(seconds!=null && seconds.isFinite() && seconds>0) (.8/seconds).coerceIn(8.0,38.0) else 38.0
+              }
+              var checkpoint=0''')
+          edit(t,'checkpoint<14 && level && distance','checkpoint<14 && level && speed<=speedLimit*1.35 && distance')
+          edit(t,'speed>38 -> "Sweep a little slower"','speed>speedLimit -> "Sweep more slowly — keep moving"')
+          a=src/'MainActivity.kt'
+          edit(a,'version=0.4.0-alpha','version=0.4.1-alpha')
+          edit(a,'State.CENTER -> { tracker.aim(SweepTracker.Direction.LEFT); change(State.LEFT); timeout(State.LEFT,token) }','''State.CENTER -> {
+                          val exposure=runCatching { androidx.exifinterface.media.ExifInterface(file.path).getAttributeDouble(androidx.exifinterface.media.ExifInterface.TAG_EXPOSURE_TIME,0.0) }.getOrNull()
+                          tracker.setExposure(exposure)
+                          trace("centre exposureSeconds=$exposure sweepSpeedLimit=${tracker.speedLimit}")
+                          tracker.aim(SweepTracker.Direction.LEFT); change(State.LEFT); timeout(State.LEFT,token)
+                      }''')
+          s=src/'Stitcher.kt'
+          edit(s,'import org.opencv.imgproc.Imgproc','import org.opencv.imgproc.Imgproc\nimport org.opencv.video.Video')
+          edit(s,'private fun sharpness(image:Mat):Double', '''private fun eccAlign(centre:Mat,side:Mat,outer:Mats,prefix:String,index:Int,log:(String)->Unit):Alignment? = Mats().use { m ->
+                  if(centre.size()!=side.size()) return@use null
+                  val w=centre.cols().toDouble(); val h=centre.rows().toDouble()
+                  val scale=min(1.0,640.0/max(w,h))
+                  val size=Size(round(w*scale),round(h*scale))
+                  val c=m.keep(Mat()); val b=m.keep(Mat())
+                  Imgproc.resize(centre,c,size,0.0,0.0,Imgproc.INTER_AREA)
+                  Imgproc.resize(side,b,size,0.0,0.0,Imgproc.INTER_AREA)
+                  Imgproc.cvtColor(c,c,Imgproc.COLOR_RGB2GRAY); Imgproc.cvtColor(b,b,Imgproc.COLOR_RGB2GRAY)
+                  val clahe=Imgproc.createCLAHE(2.0,Size(8.0,8.0))
+                  try { clahe.apply(c,c); clahe.apply(b,b) } finally { clahe.clear() }
+                  val mask=m.keep(Mat())
+                  val expectedSign=if(prefix=="left") -1.0 else 1.0
+                  var bestScore=0.0; var bestMatrix:Mat?=null; var bestShift=0.0
+                  val sw=c.cols().toDouble(); val sh=c.rows().toDouble()
+                  val expectedSeed=-expectedSign*min(sw/3,index*sw/30)
+                  for(seed in listOf(0.0,expectedSeed)) {
+                      val warp=m.keep(Mat.eye(2,3,CvType.CV_32F))
+                      warp.put(0,2,floatArrayOf(seed.toFloat()))
+                      try {
+                          val score=Video.findTransformECC(c,b,warp,Video.MOTION_EUCLIDEAN,TermCriteria(TermCriteria.COUNT+TermCriteria.EPS,60,1e-4),mask,5)
+                          val inv=m.keep(Mat()); Imgproc.invertAffineTransform(warp,inv)
+                          val aa=inv.get(0,0)[0]; val bb=inv.get(0,1)[0]
+                          val dd=inv.get(1,0)[0]; val ee=inv.get(1,1)[0]
+                          val tx=inv.get(0,2)[0]; val ty=inv.get(1,2)[0]
+                          val dx=aa*sw/2+bb*sh/2+tx-sw/2
+                          val dy=dd*sw/2+ee*sh/2+ty-sh/2
+                          val rotation=abs(Math.toDegrees(atan2(dd,aa)))
+                          log("ECC seed=$seed score=$score dx=$dx dy=$dy rotation=$rotation")
+                          if(!score.isFinite() || score<.80 || dx*expectedSign<=0 || abs(dx) !in (sw*.025)..(sw*.70) ||
+                              abs(dy)>sh*.15 || rotation>12.0) continue
+                          if(score>bestScore) {
+                              val full=m.keep(Mat.eye(3,3,CvType.CV_64F))
+                              full.put(0,0,aa); full.put(0,1,bb*(w/sw)/(h/sh)); full.put(0,2,tx*w/sw)
+                              full.put(1,0,dd*(h/sh)/(w/sw)); full.put(1,1,ee); full.put(1,2,ty*h/sh)
+                              bestMatrix=full; bestShift=dx*w/sw; bestScore=score
+                          }
+                      } catch(e:Exception) { log("ECC seed=$seed rejected: ${e.message}") }
+                  }
+                  val best=bestMatrix ?: return@use null
+                  log("ECC accepted score=$bestScore shift=$bestShift")
+                  Alignment(outer.keep(best.clone()),bestShift)
+              }
+              private fun sharpness(image:Mat):Double''')
+          edit(s,'var alignment=match(centre,.025)\n                        var method="direct"','''var alignment=match(centre,.025)
+                                  var method="direct"
+                                  if(alignment==null) {
+                                      val index=file.nameWithoutExtension.substringAfterLast('_').toIntOrNull() ?: 1
+                                      alignment=eccAlign(centre,side,local,prefix,index,log)
+                                      if(alignment!=null) method="ECC"
+                                  }''')
+          gradle=root/'app/build.gradle.kts'
+          edit(gradle,'versionCode = 4','versionCode = 5')
+          edit(gradle,'versionName = "0.4.0-alpha"','versionName = "0.4.1-alpha"')
+          test=root/'app/src/test/java/com/selfiesweep/camera/GuidedSweepTest.kt'
+          edit(test,'    @Test fun continuousWithoutHolding()','''    @Test fun lowLightRequiresSlowerMotionNotHolding() {
+                  val s=GuidedSweep(); s.begin(Pose(0.0,0.0,0.0)); s.setExposure(1.0/15.0)
+                  assertEquals(12.0,s.speedLimit,.01)
+                  assertFalse(s.update(Pose(0.0,0.0,0.0),100).ready)
+                  assertFalse(s.update(Pose(-6.0,0.0,0.0),200).ready)
+                  assertTrue(s.update(Pose(-7.0,0.0,0.0),400).ready)
+                  assertFalse(s.advance())
+              }
+              @Test fun continuousWithoutHolding()''')
+          # Default speed gating should still permit continuous normal-light sweeps.
+          edit(test,'100L+i*160','100L+i*480') if False else None
+          # Ensure the coverage-gap test is testing coverage, rather than high angular speed.
+          test.write_text(test.read_text().replace('100L+i*160','100L+i*480').replace('listOf(5.0,10.0,36.0,40.0,22.0)','listOf(5.0,10.0,34.0,38.0,22.0)'))
+          print('V0.4.1 low-light guidance and bounded ECC fallback prepared')
+          PYTHON
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
