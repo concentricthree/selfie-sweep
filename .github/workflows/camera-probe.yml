@@ -34,8 +34,8 @@ jobs:
                   applicationId = "com.selfiesweep.probe"
                   minSdk = 29
                   targetSdk = 36
-                  versionCode = 1
-                  versionName = "0.1"
+                  versionCode = 2
+                  versionName = "0.2"
               }
               compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
           }
@@ -91,14 +91,27 @@ jobs:
               private int generation;
               private boolean resumed, busy;
               private long captureNumber;
+              private Image pendingRaw;
+              private CaptureResult pendingRawResult;
+              private CameraCharacteristics pendingRawCharacteristics;
+              private int pendingRawOrientation;
+              private int pendingRawToken;
+              private void clearRaw() {
+                  if(pendingRaw!=null){pendingRaw.close();pendingRaw=null;}
+                  pendingRawResult=null; pendingRawCharacteristics=null;
+              }
               private final int purple = Color.rgb(179,155,255);
           
               private static class Mode {
                   final String id, physical, label;
                   final float zoom;
                   final boolean off;
+                  final int format;
                   Mode(String id,String physical,String label,float zoom,boolean off) {
-                      this.id=id; this.physical=physical; this.label=label; this.zoom=zoom; this.off=off;
+                      this(id,physical,label,zoom,off,ImageFormat.JPEG);
+                  }
+                  Mode(String id,String physical,String label,float zoom,boolean off,int format) {
+                      this.id=id; this.physical=physical; this.label=label; this.zoom=zoom; this.off=off; this.format=format;
                   }
                   @Override public String toString() { return label; }
               }
@@ -141,7 +154,7 @@ jobs:
                   share.setOnClickListener(v->{ Intent intent=new Intent(Intent.ACTION_SEND); intent.setType("text/plain");
                       intent.putExtra(Intent.EXTRA_TEXT,report.toString()); startActivity(Intent.createChooser(intent,"Share camera report")); });
                   root.addView(buttons);
-                  log("probe=0.1 device="+Build.MANUFACTURER+" "+Build.MODEL+" sdk="+Build.VERSION.SDK_INT);
+                  log("probe=0.2 device="+Build.MANUFACTURER+" "+Build.MODEL+" sdk="+Build.VERSION.SDK_INT);
                   preview.setSurfaceTextureListener(new TextureView.SurfaceTextureListener(){
                       @Override public void onSurfaceTextureAvailable(SurfaceTexture s,int w,int h){ openSelected(); }
                       @Override public void onSurfaceTextureSizeChanged(SurfaceTexture s,int w,int h){}
@@ -169,6 +182,25 @@ jobs:
                   if(list!=null) for(int i:list) if(i==CaptureRequest.DISTORTION_CORRECTION_MODE_OFF) return true;
                   return false;
               }
+              private String formatName(int format) {
+                  return format==ImageFormat.RAW_SENSOR?"RAW":format==ImageFormat.YUV_420_888?"YUV":"JPEG";
+              }
+              private boolean hasFormat(CameraCharacteristics c,int format) {
+                  StreamConfigurationMap map=c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+                  if(map==null)return false;
+                  Size[] sizes=map.getOutputSizes(format);
+                  return sizes!=null&&sizes.length>0;
+              }
+              private void addExtraModes(String id,String physical,CameraCharacteristics c,float zoom) {
+                  String prefix=physical==null?"Camera "+id+" · minimum":"Physical "+physical+" via "+id+" · native";
+                  if(physical!=null&&offSupported(c)) modes.add(new Mode(id,physical,prefix+" JPEG OFF",zoom,true));
+                  if(hasFormat(c,ImageFormat.YUV_420_888)) {
+                      modes.add(new Mode(id,physical,prefix+" YUV",zoom,false,ImageFormat.YUV_420_888));
+                      if(offSupported(c)) modes.add(new Mode(id,physical,prefix+" YUV OFF",zoom,true,ImageFormat.YUV_420_888));
+                  }
+                  if(hasFormat(c,ImageFormat.RAW_SENSOR))
+                      modes.add(new Mode(id,physical,prefix+" RAW DNG",zoom,false,ImageFormat.RAW_SENSOR));
+              }
               private void describe(String id,CameraCharacteristics c) {
                   StreamConfigurationMap map=c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
                   log("id="+id+" facing="+c.get(CameraCharacteristics.LENS_FACING)+" level="+c.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)
@@ -179,7 +211,12 @@ jobs:
                       +" distortionModes="+Arrays.toString(c.get(CameraCharacteristics.DISTORTION_CORRECTION_AVAILABLE_MODES))
                       +" capabilities="+Arrays.toString(c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES))
                       +" sensorOrientation="+c.get(CameraCharacteristics.SENSOR_ORIENTATION)
-                      +" physicalIds="+c.getPhysicalCameraIds()+" JPEG="+(map==null?"none":Arrays.toString(map.getOutputSizes(ImageFormat.JPEG))));
+                      +" physicalIds="+c.getPhysicalCameraIds()+" JPEG="+(map==null?"none":Arrays.toString(map.getOutputSizes(ImageFormat.JPEG)))
+                      +" YUV="+(map==null?"none":Arrays.toString(map.getOutputSizes(ImageFormat.YUV_420_888)))
+                      +" RAW="+(map==null?"none":Arrays.toString(map.getOutputSizes(ImageFormat.RAW_SENSOR)))
+                      +" intrinsics="+Arrays.toString(c.get(CameraCharacteristics.LENS_INTRINSIC_CALIBRATION))
+                      +" lensDistortion="+Arrays.toString(c.get(CameraCharacteristics.LENS_DISTORTION))
+                      +" physicalRequestKeys="+c.getAvailablePhysicalCameraRequestKeys());
               }
               private void enumerate(){
                   modes.clear();
@@ -202,12 +239,14 @@ jobs:
                               if(Math.abs(min-1f)>.001f && range!=null&&range.contains(1f))
                                   modes.add(new Mode(id,null,"Camera "+id+" · native 1×, distortion OFF",1f,true));
                           }
+                          addExtraModes(id,null,c,min);
                           for(String physical:c.getPhysicalCameraIds()) {
                               try {
                                   CameraCharacteristics pc=manager.getCameraCharacteristics(physical);
                                   describe(physical,pc);
                                   if(!publicIds.contains(physical)) {
                                       modes.add(new Mode(id,physical,"Physical "+physical+" via "+id+" · native",1f,false));
+                                      addExtraModes(id,physical,pc,1f);
                                   }
                               } catch(Exception ex) { log("physical "+physical+" unavailable: "+ex); }
                           }
@@ -224,7 +263,7 @@ jobs:
                   } catch(Exception ex){state("Camera enumeration failed");log(ex.toString());}
               }
               private void closeCamera(){
-                  generation++; busy=false;
+                  generation++; busy=false; clearRaw();
                   if(take!=null) take.setEnabled(false);
                   if(session!=null){session.close();session=null;}
                   if(device!=null){device.close();device=null;}
@@ -266,7 +305,7 @@ jobs:
                       if(map==null) throw new IllegalStateException("No stream configuration");
                       Rect active=c.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
                       double aspect=active==null?4.0/3:((double)active.width()/active.height());
-                      Size jpeg=choose(map.getOutputSizes(ImageFormat.JPEG),aspect,false);
+                      Size jpeg=choose(map.getOutputSizes(selected.format),aspect,false);
                       Size live=choose(map.getOutputSizes(SurfaceTexture.class),(double)jpeg.getWidth()/jpeg.getHeight(),true);
                       Integer orientation=c.get(CameraCharacteristics.SENSOR_ORIENTATION);
                       final int angle=orientation==null?270:orientation;
@@ -279,18 +318,18 @@ jobs:
                       SurfaceTexture texture=preview.getSurfaceTexture(); if(texture==null) throw new IllegalStateException("No preview surface");
                       texture.setDefaultBufferSize(live.getWidth(),live.getHeight());
                       previewSurface=new Surface(texture);
-                      reader=ImageReader.newInstance(jpeg.getWidth(),jpeg.getHeight(),ImageFormat.JPEG,2);
+                      reader=ImageReader.newInstance(jpeg.getWidth(),jpeg.getHeight(),selected.format,2);
                       reader.setOnImageAvailableListener(r->receive(r,selected,token),main);
                       OutputConfiguration p=new OutputConfiguration(previewSurface), j=new OutputConfiguration(reader.getSurface());
                       if(selected.physical!=null){p.setPhysicalCameraId(selected.physical);j.setPhysicalCameraId(selected.physical);}
-                      log("configured mode="+selected.label+" preview="+live+" JPEG="+jpeg+" sensorOrientation="+angle);
+                      log("configured mode="+selected.label+" preview="+live+" format="+formatName(selected.format)+" output="+jpeg+" sensorOrientation="+angle);
                       CameraDevice current=device;
                       SessionConfiguration config=new SessionConfiguration(SessionConfiguration.SESSION_REGULAR,Arrays.asList(p,j),command->main.post(command),new CameraCaptureSession.StateCallback(){
                           @Override public void onConfigured(CameraCaptureSession s){
                               if(token!=generation){s.close();return;}
                               session=s;
                               try{
-                                  CaptureRequest.Builder req=current.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
+                                  CaptureRequest.Builder req=builder(current,CameraDevice.TEMPLATE_PREVIEW,selected);
                                   req.addTarget(previewSurface); controls(req,selected);
                                   s.setRepeatingRequest(req.build(),null,main);
                                   state(selected.label+"\nHold still, then capture");
@@ -302,6 +341,9 @@ jobs:
                       current.createCaptureSession(config);
                   }catch(Exception ex){failure("Configuration failed: "+ex);}
               }
+              private CaptureRequest.Builder builder(CameraDevice d,int template,Mode selected) throws CameraAccessException {
+                  return selected.physical==null?d.createCaptureRequest(template):d.createCaptureRequest(template,Collections.singleton(selected.physical));
+              }
               private void controls(CaptureRequest.Builder b,Mode selected) throws CameraAccessException{
                   CameraCharacteristics c=manager.getCameraCharacteristics(selected.id);
                   b.set(CaptureRequest.CONTROL_MODE,CaptureRequest.CONTROL_MODE_AUTO);
@@ -309,15 +351,35 @@ jobs:
                   if(af!=null)for(int v:af)if(v==CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE){b.set(CaptureRequest.CONTROL_AF_MODE,v);break;}
                   if(Build.VERSION.SDK_INT>=30&&selected.physical==null&&range(c)!=null) b.set(CaptureRequest.CONTROL_ZOOM_RATIO,selected.zoom);
                   if(selected.off&&offSupported(c)) b.set(CaptureRequest.DISTORTION_CORRECTION_MODE,CaptureRequest.DISTORTION_CORRECTION_MODE_OFF);
+                  if(selected.physical!=null) {
+                      List<CaptureRequest.Key<?>> keys=c.getAvailablePhysicalCameraRequestKeys();
+                      CameraCharacteristics pc=manager.getCameraCharacteristics(selected.physical);
+                      if(keys!=null&&keys.contains(CaptureRequest.SCALER_CROP_REGION)) {
+                          Rect full=pc.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
+                          if(selected.off) {
+                              Rect pre=pc.get(CameraCharacteristics.SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE);
+                              if(pre!=null) full=pre;
+                          }
+                          if(full!=null)b.setPhysicalCameraKey(CaptureRequest.SCALER_CROP_REGION,full,selected.physical);
+                      }
+                      if(selected.off&&keys!=null&&keys.contains(CaptureRequest.DISTORTION_CORRECTION_MODE)&&offSupported(pc))
+                          b.setPhysicalCameraKey(CaptureRequest.DISTORTION_CORRECTION_MODE,CaptureRequest.DISTORTION_CORRECTION_MODE_OFF,selected.physical);
+                  }
+                  if(selected.format==ImageFormat.RAW_SENSOR) {
+                      int[] modes=c.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_LENS_SHADING_MAP_MODES);
+                      if(modes!=null)for(int v:modes)if(v==CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON){
+                          b.set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE,v);break;
+                      }
+                  }
               }
               private void capture(){
                   if(busy||session==null||device==null||reader==null||mode==null) return;
-                  Mode selected=mode; int token=generation; busy=true;take.setEnabled(false);
+                  Mode selected=mode; int token=generation; busy=true;take.setEnabled(false); clearRaw();
                   try{
                       CameraCharacteristics c=manager.getCameraCharacteristics(selected.physical==null?selected.id:selected.physical);
                       Integer sensor=c.get(CameraCharacteristics.SENSOR_ORIENTATION);
                       int orientation=sensor==null?270:sensor;
-                      CaptureRequest.Builder b=device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
+                      CaptureRequest.Builder b=builder(device,CameraDevice.TEMPLATE_STILL_CAPTURE,selected);
                       b.addTarget(reader.getSurface());controls(b,selected);
                       b.set(CaptureRequest.JPEG_ORIENTATION,orientation);b.set(CaptureRequest.JPEG_QUALITY,(byte)95);
                       long serial=++captureNumber;
@@ -331,28 +393,115 @@ jobs:
                                   +" focalMm="+result.get(CaptureResult.LENS_FOCAL_LENGTH)+" exposureNs="+result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
                                   +" iso="+result.get(CaptureResult.SENSOR_SENSITIVITY)+" distortion="+result.get(CaptureResult.DISTORTION_CORRECTION_MODE)
                                   +" activePhysicalId="+result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID));
-                              if(selected.physical!=null) {
-                                  CaptureResult physical=result.getPhysicalCameraResults().get(selected.physical);
-                                  if(physical!=null) log("physical result crop="+physical.get(CaptureResult.SCALER_CROP_REGION)+" focalMm="+physical.get(CaptureResult.LENS_FOCAL_LENGTH));
+                              CaptureResult physical=selected.physical==null?null:result.getPhysicalCameraResults().get(selected.physical);
+                              if(physical!=null) log("physical result crop="+physical.get(CaptureResult.SCALER_CROP_REGION)+" focalMm="+physical.get(CaptureResult.LENS_FOCAL_LENGTH)+" distortion="+physical.get(CaptureResult.DISTORTION_CORRECTION_MODE)+" timestamp="+physical.get(CaptureResult.SENSOR_TIMESTAMP));
+                              if(selected.format==ImageFormat.RAW_SENSOR && busy) {
+                                  if(selected.physical!=null&&physical==null){clearRaw();busy=false;take.setEnabled(true);state("Physical RAW result not exposed");log("RAW missing physical metadata");return;}
+                                  pendingRawResult=physical==null?result:physical;
+                                  pendingRawCharacteristics=c;pendingRawOrientation=orientation;pendingRawToken=token;
+                                  saveRawIfReady(selected);
                               }
                           }
                           @Override public void onCaptureFailed(CameraCaptureSession s,CaptureRequest request,CaptureFailure f){
                               if(token==generation){busy=false;take.setEnabled(true);state("Capture failed");log("capture failed reason="+f.getReason());}
                           }
                       },main);
-                      main.postDelayed(()->{if(token==generation&&busy&&captureNumber==serial){busy=false;take.setEnabled(true);state("Capture timed out — select another mode");log("capture timeout #"+serial);}},12000);
+                      main.postDelayed(()->{if(token==generation&&busy&&captureNumber==serial){clearRaw();busy=false;take.setEnabled(true);state("Capture timed out — select another mode");log("capture timeout #"+serial);}},12000);
                   }catch(Exception ex){busy=false;take.setEnabled(true);state("Capture failed");log(ex.toString());}
+              }
+              private String fileStem(Mode selected) {
+                  return "Probe_"+captureNumber+"_"+selected.id+(selected.physical==null?"":"_physical"+selected.physical)+"_"+String.format(Locale.US,"%.3f",selected.zoom)+(selected.off?"_off":"")+"_"+formatName(selected.format)+"_"+System.currentTimeMillis();
+              }
+              private void saveRawIfReady(Mode selected) {
+                  if(pendingRaw==null||pendingRawResult==null)return;
+                  final Image image=pendingRaw;pendingRaw=null;
+                  final CaptureResult result=pendingRawResult;
+                  final CameraCharacteristics chars=pendingRawCharacteristics;
+                  final int token=pendingRawToken;
+                  final int orientation=pendingRawOrientation;
+                  pendingRawResult=null;pendingRawCharacteristics=null;
+                  Long timestamp=result.get(CaptureResult.SENSOR_TIMESTAMP);
+                  if(timestamp==null||image.getTimestamp()!=timestamp) {
+                      log("RAW timestamp mismatch image="+image.getTimestamp()+" result="+timestamp);
+                      image.close();busy=false;take.setEnabled(true);state("RAW metadata mismatch");return;
+                  }
+                  String name=fileStem(selected)+".dng";
+                  log("RAW "+name+" "+image.getWidth()+"x"+image.getHeight());
+                  android.net.Uri uri=null;
+                  try(Image raw=image; DngCreator dng=new DngCreator(chars,result)) {
+                      dng.setOrientation(orientation==270?8:orientation==90?6:orientation==180?3:1);
+                      ContentValues values=new ContentValues();
+                      values.put(MediaStore.Images.Media.DISPLAY_NAME,name);
+                      values.put(MediaStore.Images.Media.MIME_TYPE,"image/x-adobe-dng");
+                      values.put(MediaStore.Images.Media.RELATIVE_PATH,Environment.DIRECTORY_PICTURES+"/SelfieSweepProbe");
+                      values.put(MediaStore.Images.Media.IS_PENDING,1);
+                      uri=getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI,values);
+                      if(uri==null)throw new IOException("Cannot create DNG");
+                      try(OutputStream out=getContentResolver().openOutputStream(uri)){
+                          if(out==null)throw new IOException("No output");
+                          dng.writeImage(out,raw);
+                      }
+                      ContentValues done=new ContentValues();done.put(MediaStore.Images.Media.IS_PENDING,0);
+                      getContentResolver().update(uri,done,null,null);
+                      log("saved "+name);if(token==generation){state("Saved "+name);busy=false;take.setEnabled(true);}
+                  }catch(Exception ex){
+                      if(uri!=null)getContentResolver().delete(uri,null,null);
+                      log("RAW save failed "+ex);if(token==generation){state("RAW capture failed");busy=false;take.setEnabled(true);}
+                  }
+              }
+              private byte[] yuvToJpeg(Image image) throws IOException {
+                  int w=image.getWidth(),h=image.getHeight();
+                  if((w&1)!=0||(h&1)!=0)throw new IOException("Odd YUV dimensions");
+                  Image.Plane[] p=image.getPlanes();
+                  byte[] nv21=new byte[w*h*3/2];
+                  java.nio.ByteBuffer y=p[0].getBuffer(),u=p[1].getBuffer(),v=p[2].getBuffer();
+                  int yBase=y.position(),uBase=u.position(),vBase=v.position();
+                  for(int row=0;row<h;row++)for(int col=0;col<w;col++)
+                      nv21[row*w+col]=y.get(yBase+row*p[0].getRowStride()+col*p[0].getPixelStride());
+                  int pos=w*h;
+                  for(int row=0;row<h/2;row++)for(int col=0;col<w/2;col++){
+                      nv21[pos++]=v.get(vBase+row*p[2].getRowStride()+col*p[2].getPixelStride());
+                      nv21[pos++]=u.get(uBase+row*p[1].getRowStride()+col*p[1].getPixelStride());
+                  }
+                  ByteArrayOutputStream out=new ByteArrayOutputStream();
+                  if(!new YuvImage(nv21,ImageFormat.NV21,w,h,null).compressToJpeg(new Rect(0,0,w,h),95,out))throw new IOException("YUV conversion failed");
+                  byte[] encoded=out.toByteArray();
+                  Bitmap b=BitmapFactory.decodeByteArray(encoded,0,encoded.length);
+                  if(b==null)throw new IOException("YUV decode failed");
+                  Bitmap rotated=b;
+                  try {
+                      Integer angle=manager.getCameraCharacteristics(mode.physical==null?mode.id:mode.physical).get(CameraCharacteristics.SENSOR_ORIENTATION);
+                      Matrix m=new Matrix();m.postRotate(angle==null?270:angle);
+                      rotated=Bitmap.createBitmap(b,0,0,b.getWidth(),b.getHeight(),m,true);
+                      out.reset();if(!rotated.compress(Bitmap.CompressFormat.JPEG,95,out))throw new IOException("YUV encode failed");
+                      return out.toByteArray();
+                  } catch(CameraAccessException ex){throw new IOException(ex);}
+                  finally {if(rotated!=b)rotated.recycle();b.recycle();}
               }
               private void receive(ImageReader r,Mode selected,int token) {
                   if(token!=generation)return;
+                  if(selected.format==ImageFormat.RAW_SENSOR) {
+                      try{
+                          Image image=r.acquireNextImage();
+                          if(image==null)return;
+                          if(!busy){image.close();return;}
+                          if(pendingRaw!=null)pendingRaw.close();
+                          pendingRaw=image;saveRawIfReady(selected);
+                      }catch(Exception ex){clearRaw();busy=false;take.setEnabled(true);log("RAW receive error "+ex);}
+                      return;
+                  }
                   byte[] bytes; int w,h;
                   try(Image image=r.acquireNextImage()){
                       if(image==null)return;
-                      w=image.getWidth();h=image.getHeight();java.nio.ByteBuffer buffer=image.getPlanes()[0].getBuffer();
-                      bytes=new byte[buffer.remaining()];buffer.get(bytes);
+                      w=image.getWidth();h=image.getHeight();
+                      if(selected.format==ImageFormat.YUV_420_888)bytes=yuvToJpeg(image);
+                      else {
+                          java.nio.ByteBuffer buffer=image.getPlanes()[0].getBuffer();
+                          bytes=new byte[buffer.remaining()];buffer.get(bytes);
+                      }
                   }catch(Exception ex){busy=false;take.setEnabled(true);log("image failed: "+ex);return;}
-                  String name="Probe_"+selected.id+(selected.physical==null?"":"_physical"+selected.physical)+"_"+String.format(Locale.US,"%.3f",selected.zoom)+(selected.off?"_off":"")+"_"+System.currentTimeMillis()+".jpg";
-                  log("JPEG "+name+" "+w+"x"+h+" bytes="+bytes.length);
+                  String name=fileStem(selected)+".jpg";
+                  log(formatName(selected.format)+" "+name+" "+w+"x"+h+" bytes="+bytes.length);
                   io.execute(()->{
                       android.net.Uri uri=null;
                       try{
@@ -364,7 +513,7 @@ jobs:
                           if(uri==null)throw new IOException("Cannot create photo");
                           try(OutputStream out=getContentResolver().openOutputStream(uri)){if(out==null)throw new IOException("No output");out.write(bytes);}
                           ContentValues done=new ContentValues();done.put(MediaStore.Images.Media.IS_PENDING,0);getContentResolver().update(uri,done,null,null);
-                          main.post(()->{log("saved "+name);if(token==generation){busy=false;take.setEnabled(true);state("Saved to Pictures/SelfieSweepProbe\n"+selected.label);}});
+                          main.post(()->{log("saved "+name);if(token==generation){busy=false;take.setEnabled(true);state("Saved "+name+"\n"+selected.label);}});
                       }catch(Exception ex){
                           if(uri!=null)getContentResolver().delete(uri,null,null);
                           main.post(()->{log("save failed "+ex);if(token==generation){busy=false;take.setEnabled(true);state("Could not save photo");}});
