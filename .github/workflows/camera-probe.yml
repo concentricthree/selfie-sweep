@@ -1,0 +1,404 @@
+name: Build Selfie Sweep Camera Probe
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/camera-probe.yml'
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Create standalone camera probe
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p probe/app/src/main/java/com/selfiesweep/probe
+          cat > probe/settings.gradle.kts <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS); repositories { google(); mavenCentral() } }
+          rootProject.name = "SelfieSweepProbe"
+          include(":app")
+          EOF
+          cat > probe/build.gradle.kts <<'EOF'
+          plugins { id("com.android.application") version "8.13.2" apply false }
+          EOF
+          cat > probe/app/build.gradle.kts <<'EOF'
+          plugins { id("com.android.application") }
+          android {
+              namespace = "com.selfiesweep.probe"
+              compileSdk = 36
+              defaultConfig {
+                  applicationId = "com.selfiesweep.probe"
+                  minSdk = 29
+                  targetSdk = 36
+                  versionCode = 1
+                  versionName = "0.1"
+              }
+              compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+          }
+          EOF
+          cat > probe/app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.CAMERA" />
+              <uses-feature android:name="android.hardware.camera.front" android:required="true" />
+              <uses-feature android:name="android.hardware.camera" android:required="false" />
+              <application android:allowBackup="false" android:label="Selfie Sweep Probe" android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity android:name=".ProbeActivity" android:exported="true" android:screenOrientation="portrait">
+                      <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+          cat > probe/app/src/main/java/com/selfiesweep/probe/ProbeActivity.java <<'EOF'
+          package com.selfiesweep.probe;
+          
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.*;
+          import android.content.pm.PackageManager;
+          import android.graphics.*;
+          import android.hardware.camera2.*;
+          import android.hardware.camera2.params.*;
+          import android.media.*;
+          import android.os.*;
+          import android.provider.MediaStore;
+          import android.util.*;
+          import android.view.*;
+          import android.widget.*;
+          import java.util.*;
+          import java.io.*;
+          import java.util.concurrent.*;
+          
+          public class ProbeActivity extends Activity {
+              private final Handler main = new Handler(Looper.getMainLooper());
+              private final ExecutorService io = Executors.newSingleThreadExecutor();
+              private final StringBuilder report = new StringBuilder();
+              private final ArrayList<Mode> modes = new ArrayList<>();
+              private CameraManager manager;
+              private TextureView preview;
+              private FrameLayout frame;
+              private Spinner selector;
+              private TextView status;
+              private Button take;
+              private CameraDevice device;
+              private CameraCaptureSession session;
+              private ImageReader reader;
+              private Surface previewSurface;
+              private Mode mode;
+              private int generation;
+              private boolean resumed, busy;
+              private long captureNumber;
+              private final int purple = Color.rgb(179,155,255);
+          
+              private static class Mode {
+                  final String id, physical, label;
+                  final float zoom;
+                  final boolean off;
+                  Mode(String id,String physical,String label,float zoom,boolean off) {
+                      this.id=id; this.physical=physical; this.label=label; this.zoom=zoom; this.off=off;
+                  }
+                  @Override public String toString() { return label; }
+              }
+              private void log(String text) {
+                  report.append(SystemClock.elapsedRealtime()).append("ms ").append(text).append('\n');
+              }
+              private void state(String text) { status.setText(text); }
+              private int dp(int value) { return Math.round(value*getResources().getDisplayMetrics().density); }
+          
+              @Override public void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  manager=(CameraManager)getSystemService(CAMERA_SERVICE);
+                  LinearLayout root=new LinearLayout(this); root.setOrientation(LinearLayout.VERTICAL);
+                  root.setBackgroundColor(Color.rgb(17,17,21));
+                  root.setOnApplyWindowInsetsListener((v,insets)->{
+                      if(Build.VERSION.SDK_INT>=30) {
+                          Insets bars=insets.getInsets(WindowInsets.Type.systemBars()|WindowInsets.Type.displayCutout());
+                          v.setPadding(bars.left,bars.top,bars.right,bars.bottom);
+                      }
+                      return insets;
+                  });
+                  setContentView(root); root.requestApplyInsets();
+                  TextView title=new TextView(this); title.setText("Selfie Sweep · Camera Probe"); title.setTextSize(20);
+                  title.setTextColor(Color.WHITE); title.setGravity(Gravity.CENTER); root.addView(title,new LinearLayout.LayoutParams(-1,dp(48)));
+                  selector=new Spinner(this); selector.setContentDescription("Camera mode"); root.addView(selector,new LinearLayout.LayoutParams(-1,dp(56)));
+                  frame=new FrameLayout(this); frame.setBackgroundColor(Color.BLACK);
+                  root.addView(frame,new LinearLayout.LayoutParams(-1,0,1));
+                  preview=new TextureView(this); preview.setContentDescription("Live front camera preview");
+                  frame.addView(preview,new FrameLayout.LayoutParams(-1,-1,Gravity.CENTER));
+                  status=new TextView(this); status.setGravity(Gravity.CENTER); status.setTextColor(Color.LTGRAY); status.setTextSize(13);
+                  root.addView(status,new LinearLayout.LayoutParams(-1,dp(60)));
+                  take=new Button(this); take.setText("Capture comparison photo"); take.setTextColor(purple); take.setEnabled(false);
+                  root.addView(take); take.setOnClickListener(v->capture());
+                  LinearLayout buttons=new LinearLayout(this);
+                  Button copy=new Button(this); copy.setText("Copy report"); buttons.addView(copy,new LinearLayout.LayoutParams(0,-2,1));
+                  copy.setOnClickListener(v->{ ClipboardManager cb=(ClipboardManager)getSystemService(CLIPBOARD_SERVICE);
+                      cb.setPrimaryClip(ClipData.newPlainText("Camera probe",report.toString())); Toast.makeText(this,"Report copied",Toast.LENGTH_SHORT).show(); });
+                  Button share=new Button(this); share.setText("Share report"); buttons.addView(share,new LinearLayout.LayoutParams(0,-2,1));
+                  share.setOnClickListener(v->{ Intent intent=new Intent(Intent.ACTION_SEND); intent.setType("text/plain");
+                      intent.putExtra(Intent.EXTRA_TEXT,report.toString()); startActivity(Intent.createChooser(intent,"Share camera report")); });
+                  root.addView(buttons);
+                  log("probe=0.1 device="+Build.MANUFACTURER+" "+Build.MODEL+" sdk="+Build.VERSION.SDK_INT);
+                  preview.setSurfaceTextureListener(new TextureView.SurfaceTextureListener(){
+                      @Override public void onSurfaceTextureAvailable(SurfaceTexture s,int w,int h){ openSelected(); }
+                      @Override public void onSurfaceTextureSizeChanged(SurfaceTexture s,int w,int h){}
+                      @Override public boolean onSurfaceTextureDestroyed(SurfaceTexture s){ closeCamera(); return true; }
+                      @Override public void onSurfaceTextureUpdated(SurfaceTexture s){}
+                  });
+                  if(checkSelfPermission(Manifest.permission.CAMERA)==PackageManager.PERMISSION_GRANTED) enumerate();
+                  else requestPermissions(new String[]{Manifest.permission.CAMERA},1);
+              }
+              @Override public void onRequestPermissionsResult(int code,String[] p,int[] results) {
+                  super.onRequestPermissionsResult(code,p,results);
+                  if(code==1 && results.length>0 && results[0]==PackageManager.PERMISSION_GRANTED) enumerate();
+                  else state("Camera permission required");
+              }
+              @Override protected void onResume(){super.onResume();resumed=true;openSelected();}
+              @Override protected void onPause(){resumed=false;closeCamera();super.onPause();}
+              @Override protected void onDestroy(){closeCamera();io.shutdown();super.onDestroy();}
+          
+              private Range<Float> range(CameraCharacteristics c) {
+                  if(Build.VERSION.SDK_INT>=30) return c.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
+                  return null;
+              }
+              private boolean offSupported(CameraCharacteristics c) {
+                  int[] list=c.get(CameraCharacteristics.DISTORTION_CORRECTION_AVAILABLE_MODES);
+                  if(list!=null) for(int i:list) if(i==CaptureRequest.DISTORTION_CORRECTION_MODE_OFF) return true;
+                  return false;
+              }
+              private void describe(String id,CameraCharacteristics c) {
+                  StreamConfigurationMap map=c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+                  log("id="+id+" facing="+c.get(CameraCharacteristics.LENS_FACING)+" level="+c.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)
+                      +" zoom="+range(c)+" active="+c.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+                      +" preCorrection="+c.get(CameraCharacteristics.SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE)
+                      +" pixels="+c.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)+" sensorMm="+c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+                      +" focalLengths="+Arrays.toString(c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS))
+                      +" distortionModes="+Arrays.toString(c.get(CameraCharacteristics.DISTORTION_CORRECTION_AVAILABLE_MODES))
+                      +" capabilities="+Arrays.toString(c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES))
+                      +" sensorOrientation="+c.get(CameraCharacteristics.SENSOR_ORIENTATION)
+                      +" physicalIds="+c.getPhysicalCameraIds()+" JPEG="+(map==null?"none":Arrays.toString(map.getOutputSizes(ImageFormat.JPEG))));
+              }
+              private void enumerate(){
+                  modes.clear();
+                  try {
+                      String[] ids=manager.getCameraIdList(); log("publicCameraIds="+Arrays.toString(ids));
+                      Set<String> publicIds=new HashSet<>(Arrays.asList(ids));
+                      for(String id:ids) {
+                          CameraCharacteristics c=manager.getCameraCharacteristics(id);
+                          if(!Objects.equals(c.get(CameraCharacteristics.LENS_FACING),CameraCharacteristics.LENS_FACING_FRONT)) continue;
+                          describe(id,c);
+                          Range<Float> range=range(c);
+                          float min=range==null?1f:range.getLower();
+                          modes.add(new Mode(id,null,"Camera "+id+" · minimum "+String.format(Locale.US,"%.3f×",min),min,false));
+                          if(range!=null && range.contains(.7f) && Math.abs(min-.7f)>.001f)
+                              modes.add(new Mode(id,null,"Camera "+id+" · 0.7×",.7f,false));
+                          if(Math.abs(min-1f)>.001f && (range==null||range.contains(1f)))
+                              modes.add(new Mode(id,null,"Camera "+id+" · native 1×",1f,false));
+                          if(offSupported(c)) {
+                              modes.add(new Mode(id,null,"Camera "+id+" · minimum, distortion OFF",min,true));
+                              if(Math.abs(min-1f)>.001f && range!=null&&range.contains(1f))
+                                  modes.add(new Mode(id,null,"Camera "+id+" · native 1×, distortion OFF",1f,true));
+                          }
+                          for(String physical:c.getPhysicalCameraIds()) {
+                              try {
+                                  CameraCharacteristics pc=manager.getCameraCharacteristics(physical);
+                                  describe(physical,pc);
+                                  if(!publicIds.contains(physical)) {
+                                      modes.add(new Mode(id,physical,"Physical "+physical+" via "+id+" · native",1f,false));
+                                  }
+                              } catch(Exception ex) { log("physical "+physical+" unavailable: "+ex); }
+                          }
+                      }
+                      if(modes.isEmpty()){state("No accessible front camera");return;}
+                      ArrayAdapter<Mode> adapter=new ArrayAdapter<>(this,android.R.layout.simple_spinner_item,modes);
+                      adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+                      selector.setAdapter(adapter);
+                      selector.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener(){
+                          @Override public void onItemSelected(android.widget.AdapterView<?> p,View v,int pos,long id){openSelected();}
+                          @Override public void onNothingSelected(android.widget.AdapterView<?> p){}
+                      });
+                      openSelected();
+                  } catch(Exception ex){state("Camera enumeration failed");log(ex.toString());}
+              }
+              private void closeCamera(){
+                  generation++; busy=false;
+                  if(take!=null) take.setEnabled(false);
+                  if(session!=null){session.close();session=null;}
+                  if(device!=null){device.close();device=null;}
+                  if(reader!=null){reader.close();reader=null;}
+                  if(previewSurface!=null){previewSurface.release();previewSurface=null;}
+                  mode=null;
+              }
+              private Size choose(Size[] sizes,double aspect,boolean small) {
+                  if(sizes==null||sizes.length==0) throw new IllegalArgumentException("No output sizes");
+                  ArrayList<Size> pool=new ArrayList<>();
+                  for(Size s:sizes) if(!small||Math.max(s.getWidth(),s.getHeight())<=1920) pool.add(s);
+                  if(pool.isEmpty()) pool.addAll(Arrays.asList(sizes));
+                  pool.sort((a,b)-> {
+                      double da=Math.abs((double)a.getWidth()/a.getHeight()-aspect), db=Math.abs((double)b.getWidth()/b.getHeight()-aspect);
+                      int cmp=Double.compare(Math.round(da*100),Math.round(db*100));
+                      return cmp!=0?cmp:Long.compare((long)b.getWidth()*b.getHeight(),(long)a.getWidth()*a.getHeight());
+                  });
+                  return pool.get(0);
+              }
+              private void openSelected(){
+                  if(!resumed||!preview.isAvailable()||modes.isEmpty()||checkSelfPermission(Manifest.permission.CAMERA)!=PackageManager.PERMISSION_GRANTED) return;
+                  int index=selector.getSelectedItemPosition(); if(index<0||index>=modes.size()) return;
+                  Mode selected=modes.get(index); if(mode==selected) return;
+                  closeCamera(); mode=selected; final int token=generation;
+                  state("Opening "+selected.label); log("opening "+selected.label);
+                  try{
+                      manager.openCamera(selected.id,new CameraDevice.StateCallback(){
+                          @Override public void onOpened(CameraDevice c){if(token!=generation||!resumed){c.close();return;}device=c;configure(selected,token);}
+                          @Override public void onDisconnected(CameraDevice c){c.close();if(token==generation)failure("Camera disconnected");}
+                          @Override public void onError(CameraDevice c,int e){c.close();if(token==generation)failure("Camera error "+e);}
+                      },main);
+                  }catch(Exception ex){failure("Open failed: "+ex);}
+              }
+              private void failure(String message){log(message);closeCamera();state(message);}
+              private void configure(Mode selected,int token){
+                  try {
+                      CameraCharacteristics c=manager.getCameraCharacteristics(selected.physical==null?selected.id:selected.physical);
+                      StreamConfigurationMap map=c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+                      if(map==null) throw new IllegalStateException("No stream configuration");
+                      Rect active=c.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
+                      double aspect=active==null?4.0/3:((double)active.width()/active.height());
+                      Size jpeg=choose(map.getOutputSizes(ImageFormat.JPEG),aspect,false);
+                      Size live=choose(map.getOutputSizes(SurfaceTexture.class),(double)jpeg.getWidth()/jpeg.getHeight(),true);
+                      Integer orientation=c.get(CameraCharacteristics.SENSOR_ORIENTATION);
+                      final int angle=orientation==null?270:orientation;
+                      boolean portrait=angle%180!=0;
+                      double ratio=portrait?(double)live.getHeight()/live.getWidth():(double)live.getWidth()/live.getHeight();
+                      Runnable fit=()->{if(token!=generation)return;int fw=frame.getWidth(),fh=frame.getHeight(); if(fw<=0||fh<=0)return;
+                          int w=Math.min(fw,(int)(fh*ratio)),h=(int)(w/ratio);
+                          preview.setLayoutParams(new FrameLayout.LayoutParams(w,h,Gravity.CENTER));preview.setScaleX(-1f);};
+                      frame.post(fit);
+                      SurfaceTexture texture=preview.getSurfaceTexture(); if(texture==null) throw new IllegalStateException("No preview surface");
+                      texture.setDefaultBufferSize(live.getWidth(),live.getHeight());
+                      previewSurface=new Surface(texture);
+                      reader=ImageReader.newInstance(jpeg.getWidth(),jpeg.getHeight(),ImageFormat.JPEG,2);
+                      reader.setOnImageAvailableListener(r->receive(r,selected,token),main);
+                      OutputConfiguration p=new OutputConfiguration(previewSurface), j=new OutputConfiguration(reader.getSurface());
+                      if(selected.physical!=null){p.setPhysicalCameraId(selected.physical);j.setPhysicalCameraId(selected.physical);}
+                      log("configured mode="+selected.label+" preview="+live+" JPEG="+jpeg+" sensorOrientation="+angle);
+                      CameraDevice current=device;
+                      SessionConfiguration config=new SessionConfiguration(SessionConfiguration.SESSION_REGULAR,Arrays.asList(p,j),command->main.post(command),new CameraCaptureSession.StateCallback(){
+                          @Override public void onConfigured(CameraCaptureSession s){
+                              if(token!=generation){s.close();return;}
+                              session=s;
+                              try{
+                                  CaptureRequest.Builder req=current.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
+                                  req.addTarget(previewSurface); controls(req,selected);
+                                  s.setRepeatingRequest(req.build(),null,main);
+                                  state(selected.label+"\nHold still, then capture");
+                                  main.postDelayed(()->{if(token==generation&&!busy)take.setEnabled(true);},1200);
+                              }catch(Exception ex){failure("Preview failed: "+ex);}
+                          }
+                          @Override public void onConfigureFailed(CameraCaptureSession s){s.close();if(token==generation)failure("This stream combination is unavailable");}
+                      });
+                      current.createCaptureSession(config);
+                  }catch(Exception ex){failure("Configuration failed: "+ex);}
+              }
+              private void controls(CaptureRequest.Builder b,Mode selected) throws CameraAccessException{
+                  CameraCharacteristics c=manager.getCameraCharacteristics(selected.id);
+                  b.set(CaptureRequest.CONTROL_MODE,CaptureRequest.CONTROL_MODE_AUTO);
+                  int[] af=c.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES);
+                  if(af!=null)for(int v:af)if(v==CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE){b.set(CaptureRequest.CONTROL_AF_MODE,v);break;}
+                  if(Build.VERSION.SDK_INT>=30&&selected.physical==null&&range(c)!=null) b.set(CaptureRequest.CONTROL_ZOOM_RATIO,selected.zoom);
+                  if(selected.off&&offSupported(c)) b.set(CaptureRequest.DISTORTION_CORRECTION_MODE,CaptureRequest.DISTORTION_CORRECTION_MODE_OFF);
+              }
+              private void capture(){
+                  if(busy||session==null||device==null||reader==null||mode==null) return;
+                  Mode selected=mode; int token=generation; busy=true;take.setEnabled(false);
+                  try{
+                      CameraCharacteristics c=manager.getCameraCharacteristics(selected.physical==null?selected.id:selected.physical);
+                      Integer sensor=c.get(CameraCharacteristics.SENSOR_ORIENTATION);
+                      int orientation=sensor==null?270:sensor;
+                      CaptureRequest.Builder b=device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
+                      b.addTarget(reader.getSurface());controls(b,selected);
+                      b.set(CaptureRequest.JPEG_ORIENTATION,orientation);b.set(CaptureRequest.JPEG_QUALITY,(byte)95);
+                      long serial=++captureNumber;
+                      log("capture #"+serial+" mode="+selected.label+" requestedZoom="+selected.zoom+" distortionOff="+selected.off);
+                      state("Capturing…");
+                      session.capture(b.build(),new CameraCaptureSession.CaptureCallback(){
+                          @Override public void onCaptureCompleted(CameraCaptureSession s,CaptureRequest request,TotalCaptureResult result){
+                              if(token!=generation)return;
+                              String zoom=Build.VERSION.SDK_INT>=30?String.valueOf(result.get(CaptureResult.CONTROL_ZOOM_RATIO)):"not exposed";
+                              log("result #"+serial+" zoom="+zoom+" crop="+result.get(CaptureResult.SCALER_CROP_REGION)
+                                  +" focalMm="+result.get(CaptureResult.LENS_FOCAL_LENGTH)+" exposureNs="+result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+                                  +" iso="+result.get(CaptureResult.SENSOR_SENSITIVITY)+" distortion="+result.get(CaptureResult.DISTORTION_CORRECTION_MODE)
+                                  +" activePhysicalId="+result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID));
+                              if(selected.physical!=null) {
+                                  CaptureResult physical=result.getPhysicalCameraResults().get(selected.physical);
+                                  if(physical!=null) log("physical result crop="+physical.get(CaptureResult.SCALER_CROP_REGION)+" focalMm="+physical.get(CaptureResult.LENS_FOCAL_LENGTH));
+                              }
+                          }
+                          @Override public void onCaptureFailed(CameraCaptureSession s,CaptureRequest request,CaptureFailure f){
+                              if(token==generation){busy=false;take.setEnabled(true);state("Capture failed");log("capture failed reason="+f.getReason());}
+                          }
+                      },main);
+                      main.postDelayed(()->{if(token==generation&&busy&&captureNumber==serial){busy=false;take.setEnabled(true);state("Capture timed out — select another mode");log("capture timeout #"+serial);}},12000);
+                  }catch(Exception ex){busy=false;take.setEnabled(true);state("Capture failed");log(ex.toString());}
+              }
+              private void receive(ImageReader r,Mode selected,int token) {
+                  if(token!=generation)return;
+                  byte[] bytes; int w,h;
+                  try(Image image=r.acquireNextImage()){
+                      if(image==null)return;
+                      w=image.getWidth();h=image.getHeight();java.nio.ByteBuffer buffer=image.getPlanes()[0].getBuffer();
+                      bytes=new byte[buffer.remaining()];buffer.get(bytes);
+                  }catch(Exception ex){busy=false;take.setEnabled(true);log("image failed: "+ex);return;}
+                  String name="Probe_"+selected.id+(selected.physical==null?"":"_physical"+selected.physical)+"_"+String.format(Locale.US,"%.3f",selected.zoom)+(selected.off?"_off":"")+"_"+System.currentTimeMillis()+".jpg";
+                  log("JPEG "+name+" "+w+"x"+h+" bytes="+bytes.length);
+                  io.execute(()->{
+                      android.net.Uri uri=null;
+                      try{
+                          ContentValues values=new ContentValues();
+                          values.put(MediaStore.Images.Media.DISPLAY_NAME,name);values.put(MediaStore.Images.Media.MIME_TYPE,"image/jpeg");
+                          values.put(MediaStore.Images.Media.RELATIVE_PATH,Environment.DIRECTORY_PICTURES+"/SelfieSweepProbe");
+                          values.put(MediaStore.Images.Media.IS_PENDING,1);
+                          uri=getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI,values);
+                          if(uri==null)throw new IOException("Cannot create photo");
+                          try(OutputStream out=getContentResolver().openOutputStream(uri)){if(out==null)throw new IOException("No output");out.write(bytes);}
+                          ContentValues done=new ContentValues();done.put(MediaStore.Images.Media.IS_PENDING,0);getContentResolver().update(uri,done,null,null);
+                          main.post(()->{log("saved "+name);if(token==generation){busy=false;take.setEnabled(true);state("Saved to Pictures/SelfieSweepProbe\n"+selected.label);}});
+                      }catch(Exception ex){
+                          if(uri!=null)getContentResolver().delete(uri,null,null);
+                          main.post(()->{log("save failed "+ex);if(token==generation){busy=false;take.setEnabled(true);state("Could not save photo");}});
+                      }
+                  });
+              }
+          }
+          
+          EOF
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools
+      - name: Install Android SDK
+        run: sdkmanager 'platforms;android-36' 'build-tools;35.0.0'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
+      - name: Compile and validate probe
+        working-directory: probe
+        run: gradle --no-daemon :app:assembleDebug :app:lintDebug
+      - name: Verify APK
+        run: test -s probe/app/build/outputs/apk/debug/app-debug.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Selfie-Sweep-Camera-Probe
+          path: probe/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: probe-validation
+          path: probe/app/build/reports/lint-results-debug.html
+          if-no-files-found: ignore
