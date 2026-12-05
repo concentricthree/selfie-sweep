@@ -34,8 +34,8 @@ jobs:
                   applicationId = "com.selfiesweep.probe"
                   minSdk = 29
                   targetSdk = 36
-                  versionCode = 2
-                  versionName = "0.2"
+                  versionCode = 3
+                  versionName = "0.3"
               }
               compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
           }
@@ -85,6 +85,7 @@ jobs:
               private Button take;
               private CameraDevice device;
               private CameraCaptureSession session;
+              private CameraExtensionSession extensionSession;
               private ImageReader reader;
               private Surface previewSurface;
               private Mode mode;
@@ -107,6 +108,8 @@ jobs:
                   final float zoom;
                   final boolean off;
                   final int format;
+                  int extension=-1;
+                  boolean extensionZoom=false;
                   Mode(String id,String physical,String label,float zoom,boolean off) {
                       this(id,physical,label,zoom,off,ImageFormat.JPEG);
                   }
@@ -154,7 +157,7 @@ jobs:
                   share.setOnClickListener(v->{ Intent intent=new Intent(Intent.ACTION_SEND); intent.setType("text/plain");
                       intent.putExtra(Intent.EXTRA_TEXT,report.toString()); startActivity(Intent.createChooser(intent,"Share camera report")); });
                   root.addView(buttons);
-                  log("probe=0.2 device="+Build.MANUFACTURER+" "+Build.MODEL+" sdk="+Build.VERSION.SDK_INT);
+                  log("probe=0.3 device="+Build.MANUFACTURER+" "+Build.MODEL+" sdk="+Build.VERSION.SDK_INT);
                   preview.setSurfaceTextureListener(new TextureView.SurfaceTextureListener(){
                       @Override public void onSurfaceTextureAvailable(SurfaceTexture s,int w,int h){ openSelected(); }
                       @Override public void onSurfaceTextureSizeChanged(SurfaceTexture s,int w,int h){}
@@ -201,6 +204,53 @@ jobs:
                   if(hasFormat(c,ImageFormat.RAW_SENSOR))
                       modes.add(new Mode(id,physical,prefix+" RAW DNG",zoom,false,ImageFormat.RAW_SENSOR));
               }
+              @android.annotation.TargetApi(31)
+              private String extensionName(int e) {
+                  switch(e) {
+                      case CameraExtensionCharacteristics.EXTENSION_NIGHT: return "Night";
+                      case CameraExtensionCharacteristics.EXTENSION_HDR: return "HDR";
+                      case CameraExtensionCharacteristics.EXTENSION_AUTO: return "Auto";
+                      case CameraExtensionCharacteristics.EXTENSION_BOKEH: return "Bokeh";
+                      case CameraExtensionCharacteristics.EXTENSION_FACE_RETOUCH: return "Face retouch";
+                      default: return "Extension "+e;
+                  }
+              }
+              @android.annotation.TargetApi(31)
+              private void addExtensionModes(String id,CameraCharacteristics c) {
+                  try {
+                      CameraExtensionCharacteristics x=manager.getCameraExtensionCharacteristics(id);
+                      log("extensions camera="+id+" supported="+x.getSupportedExtensions());
+                      for(int e:x.getSupportedExtensions()) {
+                          try {
+                              java.util.List<Size> sizes=x.getExtensionSupportedSizes(e,ImageFormat.JPEG);
+                              java.util.List<Size> previews=x.getExtensionSupportedSizes(e,SurfaceTexture.class);
+                              boolean zoom=false;
+                              if(Build.VERSION.SDK_INT>=33) {
+                                  Set<CaptureRequest.Key> keys=x.getAvailableCaptureRequestKeys(e);
+                                  zoom=keys.contains(CaptureRequest.CONTROL_ZOOM_RATIO);
+                                  log("extension "+extensionName(e)+" requestKeys="+keys+" resultKeys="+x.getAvailableCaptureResultKeys(e));
+                              }
+                              Range<Float> zr=null;
+                              // Query the newer public extension-specific characteristic if this OS implements it.
+                              try {
+                                  java.lang.reflect.Method getter=CameraExtensionCharacteristics.class.getMethod("get",int.class,CameraCharacteristics.Key.class);
+                                  Object value=getter.invoke(x,e,CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
+                                  if(value instanceof Range) {
+                                      @SuppressWarnings("unchecked") Range<Float> cast=(Range<Float>)value;
+                                      zr=cast;
+                                  }
+                              }catch(Exception ignored){log("extension-specific zoom range not exposed");}
+                              Range<Float> normal=range(c);
+                              Range<Float> use=zr!=null?zr:normal;
+                              float min=zoom&&use!=null?use.getLower():1f;
+                              log("extension camera="+id+" name="+extensionName(e)+" JPEG="+sizes+" previews="+previews+" extensionZoom="+zr+" regularZoom="+normal+" zoomControl="+zoom);
+                              if(sizes.isEmpty()||previews.isEmpty())continue;
+                              Mode m=new Mode(id,null,"Camera "+id+" · "+extensionName(e)+" extension · "+String.format(Locale.US,"%.3f×",min),min,false);
+                              m.extension=e;m.extensionZoom=zoom;modes.add(m);
+                          }catch(Exception ex){log("extension enumeration failed "+e+": "+ex);}
+                      }
+                  }catch(Exception ex){log("extension query failed "+id+": "+ex);}
+              }
               private void describe(String id,CameraCharacteristics c) {
                   StreamConfigurationMap map=c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
                   log("id="+id+" facing="+c.get(CameraCharacteristics.LENS_FACING)+" level="+c.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)
@@ -239,6 +289,7 @@ jobs:
                               if(Math.abs(min-1f)>.001f && range!=null&&range.contains(1f))
                                   modes.add(new Mode(id,null,"Camera "+id+" · native 1×, distortion OFF",1f,true));
                           }
+                          if(Build.VERSION.SDK_INT>=31) addExtensionModes(id,c);
                           addExtraModes(id,null,c,min);
                           for(String physical:c.getPhysicalCameraIds()) {
                               try {
@@ -265,6 +316,7 @@ jobs:
               private void closeCamera(){
                   generation++; busy=false; clearRaw();
                   if(take!=null) take.setEnabled(false);
+                  if(Build.VERSION.SDK_INT>=31 && extensionSession!=null){extensionSession.close();extensionSession=null;}
                   if(session!=null){session.close();session=null;}
                   if(device!=null){device.close();device=null;}
                   if(reader!=null){reader.close();reader=null;}
@@ -307,6 +359,11 @@ jobs:
                       double aspect=active==null?4.0/3:((double)active.width()/active.height());
                       Size jpeg=choose(map.getOutputSizes(selected.format),aspect,false);
                       Size live=choose(map.getOutputSizes(SurfaceTexture.class),(double)jpeg.getWidth()/jpeg.getHeight(),true);
+                      if(Build.VERSION.SDK_INT>=31 && selected.extension>=0) {
+                          CameraExtensionCharacteristics x=manager.getCameraExtensionCharacteristics(selected.id);
+                          jpeg=choose(x.getExtensionSupportedSizes(selected.extension,ImageFormat.JPEG).toArray(new Size[0]),aspect,false);
+                          live=choose(x.getExtensionSupportedSizes(selected.extension,SurfaceTexture.class).toArray(new Size[0]),(double)jpeg.getWidth()/jpeg.getHeight(),true);
+                      }
                       Integer orientation=c.get(CameraCharacteristics.SENSOR_ORIENTATION);
                       final int angle=orientation==null?270:orientation;
                       boolean portrait=angle%180!=0;
@@ -324,6 +381,10 @@ jobs:
                       if(selected.physical!=null){p.setPhysicalCameraId(selected.physical);j.setPhysicalCameraId(selected.physical);}
                       log("configured mode="+selected.label+" preview="+live+" format="+formatName(selected.format)+" output="+jpeg+" sensorOrientation="+angle);
                       CameraDevice current=device;
+                      if(Build.VERSION.SDK_INT>=31 && selected.extension>=0) {
+                          configureExtension(selected,token,current,p,j);
+                          return;
+                      }
                       SessionConfiguration config=new SessionConfiguration(SessionConfiguration.SESSION_REGULAR,Arrays.asList(p,j),command->main.post(command),new CameraCaptureSession.StateCallback(){
                           @Override public void onConfigured(CameraCaptureSession s){
                               if(token!=generation){s.close();return;}
@@ -340,6 +401,59 @@ jobs:
                       });
                       current.createCaptureSession(config);
                   }catch(Exception ex){failure("Configuration failed: "+ex);}
+              }
+              @android.annotation.TargetApi(31)
+              private void extensionControls(CaptureRequest.Builder b,Mode selected) {
+                  if(Build.VERSION.SDK_INT>=33 && selected.extensionZoom)
+                      b.set(CaptureRequest.CONTROL_ZOOM_RATIO,selected.zoom);
+              }
+              @android.annotation.TargetApi(31)
+              private void configureExtension(Mode selected,int token,CameraDevice current,OutputConfiguration p,OutputConfiguration j) throws CameraAccessException {
+                  ExtensionSessionConfiguration config=new ExtensionSessionConfiguration(selected.extension,Arrays.asList(p,j),command->main.post(command),new CameraExtensionSession.StateCallback(){
+                      @Override public void onConfigured(CameraExtensionSession s) {
+                          if(token!=generation){s.close();return;}
+                          extensionSession=s;
+                          try {
+                              CaptureRequest.Builder b=current.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
+                              b.addTarget(previewSurface);extensionControls(b,selected);
+                              s.setRepeatingRequest(b.build(),command->main.post(command),new CameraExtensionSession.ExtensionCaptureCallback(){});
+                              state(selected.label+"\nHold still, then capture");
+                              main.postDelayed(()->{if(token==generation&&!busy)take.setEnabled(true);},1500);
+                          }catch(Exception ex){failure("Extension preview failed: "+ex);}
+                      }
+                      @Override public void onConfigureFailed(CameraExtensionSession s) {
+                          s.close();if(token==generation)failure("Extension session unavailable");
+                      }
+                  });
+                  current.createExtensionSession(config);
+              }
+              @android.annotation.TargetApi(31)
+              private void captureExtension(Mode selected) {
+                  if(busy||extensionSession==null||device==null||reader==null)return;
+                  int token=generation;busy=true;take.setEnabled(false);
+                  long serial=++captureNumber;
+                  try {
+                      CameraCharacteristics c=manager.getCameraCharacteristics(selected.id);
+                      Integer orientation=c.get(CameraCharacteristics.SENSOR_ORIENTATION);
+                      CaptureRequest.Builder b=device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
+                      b.addTarget(reader.getSurface());extensionControls(b,selected);
+                      if(Build.VERSION.SDK_INT>=33) {
+                          Set<CaptureRequest.Key> keys=manager.getCameraExtensionCharacteristics(selected.id).getAvailableCaptureRequestKeys(selected.extension);
+                          if(keys.contains(CaptureRequest.JPEG_ORIENTATION))b.set(CaptureRequest.JPEG_ORIENTATION,orientation==null?270:orientation);
+                          if(keys.contains(CaptureRequest.JPEG_QUALITY))b.set(CaptureRequest.JPEG_QUALITY,(byte)95);
+                      }
+                      log("extension capture #"+serial+" mode="+selected.label+" zoom="+selected.zoom);
+                      state("Processing "+extensionName(selected.extension)+"…");
+                      extensionSession.capture(b.build(),command->main.post(command),new CameraExtensionSession.ExtensionCaptureCallback(){
+                          @Override public void onCaptureFailed(CameraExtensionSession s,CaptureRequest r) {
+                              if(token==generation&&serial==captureNumber){busy=false;take.setEnabled(true);log("extension capture failed");state("Extension capture failed");}
+                          }
+                          @Override public void onCaptureResultAvailable(CameraExtensionSession s,CaptureRequest r,TotalCaptureResult result) {
+                              if(token==generation)log("extension result #"+serial+" zoom="+result.get(CaptureResult.CONTROL_ZOOM_RATIO)+" crop="+result.get(CaptureResult.SCALER_CROP_REGION)+" exposureNs="+result.get(CaptureResult.SENSOR_EXPOSURE_TIME)+" iso="+result.get(CaptureResult.SENSOR_SENSITIVITY));
+                          }
+                      });
+                      main.postDelayed(()->{if(token==generation&&busy&&serial==captureNumber){log("extension timed out");failure("Extension capture timed out — reselect mode");}},45000);
+                  }catch(Exception ex){busy=false;take.setEnabled(true);log("extension error "+ex);state("Extension capture failed");}
               }
               private CaptureRequest.Builder builder(CameraDevice d,int template,Mode selected) throws CameraAccessException {
                   return selected.physical==null?d.createCaptureRequest(template):d.createCaptureRequest(template,Collections.singleton(selected.physical));
@@ -373,6 +487,7 @@ jobs:
                   }
               }
               private void capture(){
+                  if(mode!=null && mode.extension>=0 && Build.VERSION.SDK_INT>=31){captureExtension(mode);return;}
                   if(busy||session==null||device==null||reader==null||mode==null) return;
                   Mode selected=mode; int token=generation; busy=true;take.setEnabled(false); clearRaw();
                   try{
@@ -410,7 +525,7 @@ jobs:
                   }catch(Exception ex){busy=false;take.setEnabled(true);state("Capture failed");log(ex.toString());}
               }
               private String fileStem(Mode selected) {
-                  return "Probe_"+captureNumber+"_"+selected.id+(selected.physical==null?"":"_physical"+selected.physical)+"_"+String.format(Locale.US,"%.3f",selected.zoom)+(selected.off?"_off":"")+"_"+formatName(selected.format)+"_"+System.currentTimeMillis();
+                  return "Probe_"+captureNumber+"_"+selected.id+(selected.physical==null?"":"_physical"+selected.physical)+"_"+String.format(Locale.US,"%.3f",selected.zoom)+(selected.off?"_off":"")+"_"+formatName(selected.format)+(selected.extension>=0?"_EXT"+selected.extension:"")+"_"+System.currentTimeMillis();
               }
               private void saveRawIfReady(Mode selected) {
                   if(pendingRaw==null||pendingRawResult==null)return;
