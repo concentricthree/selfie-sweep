@@ -181,6 +181,280 @@ jobs:
           ''')
           print('Selfie Sweep v0.2 source and regression tests prepared.')
           PYTHON
+      - name: Apply v0.3 guided multi-frame capture and opt-in diagnostics
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          root=Path('selfie-sweep-build')
+          src=root/'app/src/main/java/com/selfiesweep/camera'
+          def edit(p,old,new):
+              s=p.read_text()
+              if s.count(old)!=1: raise SystemExit(f'Unexpected source {p.name}: {old[:120]} count={s.count(old)}')
+              p.write_text(s.replace(old,new,1))
+          (src/'GuidedSweep.kt').write_text('''package com.selfiesweep.camera
+          import kotlin.math.abs
+          class GuidedSweep {
+              private val targets = doubleArrayOf(12.0,24.0,36.0)
+              var checkpoint = 0
+                  private set
+              private var origin: Pose? = null
+              private var side = SweepTracker.Direction.LEFT
+              private var previous: Pair<Pose,Long>? = null
+              private var stableSince: Long? = null
+              data class Guide(val offset:Double,val progress:Float,val ready:Boolean,val message:String,val speed:Double)
+              fun begin(p:Pose) { origin=p; aim(SweepTracker.Direction.LEFT) }
+              fun aim(d:SweepTracker.Direction) { side=d; checkpoint=0; previous=null; stableSince=null }
+              fun advance():Boolean {
+                  checkpoint++; previous=null; stableSince=null
+                  return checkpoint>=targets.size
+              }
+              fun update(p:Pose,now:Long):Guide {
+                  val o=origin ?: return Guide(0.0,0f,false,"Hold upright",0.0)
+                  val offset=SweepTracker.delta(p.heading,o.heading)
+                  val distance=offset*side.sign
+                  val old=previous; previous=p to now
+                  val dt=if(old==null) 0.0 else (now-old.second)/1000.0
+                  val speed=if(old==null||dt<=0||dt>0.5) 999.0 else maxOf(abs(SweepTracker.delta(p.heading,old.first.heading)),abs(p.elevation-old.first.elevation),abs(SweepTracker.delta(p.tilt,old.first.tilt)))/dt
+                  if(checkpoint>=targets.size) return Guide(offset,1f,false,"Captured",speed)
+                  val target=targets[checkpoint]
+                  val aligned=abs(distance-target)<=5.0
+                  val level=abs(p.elevation-o.elevation)<=12 && abs(SweepTracker.delta(p.tilt,o.tilt))<=12
+                  if(aligned&&level&&speed<=20.0) { if(stableSince==null) stableSince=now } else stableSince=null
+                  val ready=stableSince?.let { now-it>=160 } ?: false
+                  val direction=side.name.lowercase()
+                  val message=when {
+                      !level -> "Keep the phone upright"
+                      distance>target+5 -> "Turn back a little"
+                      !aligned -> "Slowly sweep $direction"
+                      speed>20 -> "Slow down"
+                      else -> "Hold briefly"
+                  }
+                  val progress=((checkpoint+(distance-(target-12.0)).div(12.0).coerceIn(0.0,.95))/targets.size).toFloat()
+                  return Guide(offset,progress,ready,message,speed)
+              }
+          }
+          ''')
+          a=src/'MainActivity.kt'
+          edit(a,'private val tracker = SweepTracker()','private val tracker = GuidedSweep()')
+          edit(a,'private var cameraStarted = false','''private var cameraStarted = false
+              private var cameraSummary = "Zoom unknown"
+              private var sessionDiagnostics = false
+              private var lastDiagnostic: File? = null
+              private var lastMotionLog = 0L
+              private var shotSerial = 0L
+              private var exporting = false
+              private lateinit var diagnosticToggle: CheckBox
+              private lateinit var exportButton: TextView
+              private val exportDocument = registerForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
+                  if(uri==null) return@registerForActivityResult
+                  val dir=lastDiagnostic ?: return@registerForActivityResult
+                  exporting=true; exportButton.isEnabled=false
+                  worker.execute {
+                      val outcome=runCatching {
+                          val stream=contentResolver.openOutputStream(uri) ?: error("Cannot open export")
+                          java.util.zip.ZipOutputStream(stream).use { zip ->
+                              dir.listFiles()?.filter { it.isFile }?.sortedBy { it.name }?.forEach { file ->
+                                  zip.putNextEntry(java.util.zip.ZipEntry(file.name))
+                                  file.inputStream().use { it.copyTo(zip) }; zip.closeEntry()
+                              }
+                          }
+                      }
+                      runOnUiThread {
+                          exporting=false
+                          if(!isDestroyed) {
+                              exportButton.isEnabled=true
+                              Toast.makeText(this,if(outcome.isSuccess) "Diagnostic ZIP saved" else "Diagnostic export failed",Toast.LENGTH_LONG).show()
+                          }
+                      }
+                  }
+              }
+              private fun record(dir:File?,message:String) {
+                  if(dir==null) return
+                  runCatching { File(dir,"events.txt").appendText("${SystemClock.elapsedRealtime()}ms $message\\n") }
+              }
+              private fun trace(message:String) { if(sessionDiagnostics) record(directory,message) }
+              private fun retain(dir:File?) {
+                  if(dir==null) return
+                  if(sessionDiagnostics) {
+                      if(lastDiagnostic!=dir) lastDiagnostic?.deleteRecursively()
+                      lastDiagnostic=dir
+                  } else dir.deleteRecursively()
+              }''')
+          edit(a,'instruction.text=g.message; guide.message=g.message; guide.invalidate()','''instruction.text=g.message; guide.message=g.message; guide.invalidate()
+                  detail.text="Frame ${tracker.checkpoint+1} of 3 · Hold briefly at each marker"
+                  if(poseTime-lastMotionLog>=120) {
+                      lastMotionLog=poseTime
+                      trace("motion state=$state checkpoint=${tracker.checkpoint+1} pose=$p offset=${g.offset} speed=${g.speed} progress=${g.progress} ready=${g.ready}")
+                  }''')
+          edit(a,'p.bindToLifecycle(this,CameraSelector.DEFAULT_FRONT_CAMERA,cameraPreview,shot)\n                capture=shot; cameraStarted=true; change(State.READY)','''val bound=p.bindToLifecycle(this,CameraSelector.DEFAULT_FRONT_CAMERA,cameraPreview,shot)
+                          capture=shot
+                          val zoom=bound.cameraInfo.zoomState.value
+                          val requested=if(zoom!=null) .7f.coerceIn(zoom.minZoomRatio,zoom.maxZoomRatio) else 1f
+                          val set=bound.cameraControl.setZoomRatio(requested)
+                          set.addListener({
+                              if(isDestroyed || capture!==shot) return@addListener
+                              val status=runCatching { set.get() }
+                              val actual=bound.cameraInfo.zoomState.value?.zoomRatio
+                              cameraSummary="requested=0.7 selected=$requested actual=$actual min=${zoom?.minZoomRatio} max=${zoom?.maxZoomRatio} zoomResult=${status.exceptionOrNull()?.message ?: "ok"}"
+                              cameraStarted=true; change(State.READY)
+                          },ContextCompat.getMainExecutor(this))''')
+          edit(a,'if(state!=State.READY) return','if(state!=State.READY || exporting) return')
+          edit(a,'tracker.begin(p); saved=false; take(State.CENTER)','''sessionDiagnostics=diagnosticToggle.isChecked
+                  lastMotionLog=0
+                  trace("session version=0.3.0-alpha model=${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL} sdk=${android.os.Build.VERSION.SDK_INT} $cameraSummary sensor=${rotation?.name} initialPose=$p")
+                  tracker.begin(p); saved=false; take(State.CENTER)''')
+          edit(a,'State.LEFT_SHOT->"left.jpg"; State.RIGHT_SHOT->"right.jpg"','State.LEFT_SHOT->"left_${tracker.checkpoint+1}.jpg"; State.RIGHT_SHOT->"right_${tracker.checkpoint+1}.jpg"')
+          edit(a,'val file=File(dir,name); val token=generation','''val file=File(dir,name); val token=generation; val serial=++shotSerial
+                  trace("capture requested name=$name pose=$pose sensorAgeMs=${SystemClock.elapsedRealtime()-poseTime}")''')
+          edit(a,'if(token!=generation || isDestroyed || state!=next) { file.delete(); return }','''if(token!=generation || isDestroyed || state!=next || serial!=shotSerial) { file.delete(); return }
+                          trace("capture saved name=$name bytes=${file.length()} callbackPose=$pose")''')
+          edit(a,'State.CENTER -> { tracker.aim(SweepTracker.Direction.LEFT); change(State.LEFT); timeout(State.LEFT,token) }\n                    State.LEFT_SHOT -> { tracker.aim(SweepTracker.Direction.RIGHT); change(State.RIGHT); timeout(State.RIGHT,token) }\n                    State.RIGHT_SHOT -> process(dir,token)','''State.CENTER -> { tracker.aim(SweepTracker.Direction.LEFT); change(State.LEFT); timeout(State.LEFT,token) }
+                              State.LEFT_SHOT -> {
+                                  if(tracker.advance()) { tracker.aim(SweepTracker.Direction.RIGHT); change(State.RIGHT); timeout(State.RIGHT,token) }
+                                  else { change(State.LEFT); timeout(State.LEFT,token) }
+                              }
+                              State.RIGHT_SHOT -> {
+                                  if(tracker.advance()) process(dir,token)
+                                  else { change(State.RIGHT); timeout(State.RIGHT,token) }
+                              }''')
+          edit(a,'if(token==generation && !isDestroyed) fail("Capture failed. Please retake.") else file.delete()','if(token==generation && !isDestroyed && serial==shotSerial) { trace("capture error $name: $exception"); fail("Capture failed. Please retake.") } else file.delete()')
+          edit(a,'if(token==generation && state==next && !isDestroyed) fail("Capture timed out. Please retake.")','if(token==generation && state==next && serial==shotSerial && !isDestroyed) fail("Capture timed out. Please retake.")')
+          edit(a,'handler.postDelayed({ if(generation==token && state==expected && !isDestroyed) fail("Sweep timed out. Please retake.") },45000)','val serial=shotSerial; handler.postDelayed({ if(generation==token && state==expected && serial==shotSerial && !isDestroyed) fail("Sweep timed out. Please retake.") },45000)')
+          edit(a,'directory=null; change(State.PROCESSING); stopCamera()\n        worker.execute {\n            val outcome=runCatching { Stitcher.stitch(File(dir,"centre.jpg"),File(dir,"left.jpg"),File(dir,"right.jpg")) }\n            dir.deleteRecursively()','''val keep=sessionDiagnostics
+                  trace("processing start")
+                  directory=null; change(State.PROCESSING); stopCamera()
+                  worker.execute {
+                      val logger: (String)->Unit = { message -> if(keep) record(dir,message) }
+                      val outcome=runCatching { Stitcher.stitchCandidates(dir,logger) }
+                      logger("processing result=${outcome.exceptionOrNull()?.stackTraceToString() ?: "success"}")''')
+          edit(a,'if(token!=generation || isDestroyed) { outcome.getOrNull()?.recycle(); return@runOnUiThread }','''if(token!=generation || isDestroyed) { dir.deleteRecursively(); outcome.getOrNull()?.recycle(); return@runOnUiThread }
+                          retain(dir)''')
+          edit(a,'generation++; directory?.deleteRecursively(); directory=null\n        errorText=message','generation++; trace("failure: $message"); retain(directory); directory=null\n        errorText=message')
+          edit(a,'generation++; directory?.deleteRecursively(); directory=null\n        photo.setImageDrawable','generation++; trace("cancelled"); retain(directory); directory=null\n        photo.setImageDrawable')
+          edit(a,'change(State.LOADING)\n    }\n    private fun change','''diagnosticToggle=CheckBox(this).apply {
+                      text="Diagnostics (retain original photos)"; setTextColor(muted); textSize=13f
+                      buttonTintList=android.content.res.ColorStateList.valueOf(purple)
+                  }
+                  add(diagnosticToggle,42,20)
+                  exportButton=text("Export diagnostic ZIP",15f,purple,true).apply {
+                      isClickable=true; isFocusable=true
+                      setOnClickListener {
+                          if(lastDiagnostic!=null && !exporting) exportDocument.launch("SelfieSweep-diagnostics.zip")
+                      }
+                  }
+                  add(exportButton,44,20)
+                  change(State.LOADING)
+              }
+              private fun change''')
+          edit(a,'state=next\n        val live','''state=next
+                  diagnosticToggle.visibility=if(next==State.READY) View.VISIBLE else View.GONE
+                  exportButton.visibility=if(lastDiagnostic!=null && next in listOf(State.READY,State.REVIEW,State.ERROR)) View.VISIBLE else View.GONE
+                  val live''')
+          edit(a,'State.READY->"Keep the phone upright. Press the shutter to begin."','State.READY->"Keep the phone upright. Press the shutter to begin."')
+          edit(a,'State.PROCESSING->"Aligning and cropping your three photos"','State.PROCESSING->"Checking overlap and aligning seven photographs"')
+          s=src/'Stitcher.kt'
+          edit(s,'import org.opencv.features2d.ORB','import org.opencv.features2d.ORB\nimport org.opencv.features2d.SIFT\nimport org.opencv.features2d.Feature2D')
+          edit(s,'private fun align(centre: Mat, side: Mat, outer: Mats): Alignment','private fun align(centre: Mat, side: Mat, outer: Mats, log:(String)->Unit = {}, featureMode:String="ORB"): Alignment')
+          edit(s,'val orb = ORB.create(8000)\n        val matcher = BFMatcher.create(Core.NORM_HAMMING, false)','val orb: Feature2D = if(featureMode=="SIFT") SIFT.create(4000) else ORB.create(8000)\n        val matcher = BFMatcher.create(if(featureMode=="SIFT") Core.NORM_L2 else Core.NORM_HAMMING, false)')
+          edit(s,'require(!cd.empty() && !sd.empty())','log("$featureMode keypoints centre=${ck.total()} side=${sk.total()}"); require(!cd.empty() && !sd.empty())')
+          edit(s,'require(pairs.size >= 16)','log("$featureMode matches=${pairs.size}"); require(pairs.size >= 16)')
+          edit(s,'if (good.size < (if(projective) 18 else 12)','log("$featureMode projective=$projective inliers=${good.size}/${pairs.size}"); if (good.size < (if(projective) 18 else 12)')
+          edit(s,'return if (projective) dx >= .13 && dy >= .18 else max(dx,dy) >= .055','log("inlier spread x=$dx y=$dy"); return if (projective) dx >= .13 && dy >= .18 else max(dx,dy) >= .055')
+          edit(s,'val shift = p[4].x - w/2','val shift = p[4].x - w/2\n                  log("projected shift=$shift vertical=${p[4].y-h/2} corners=${p.take(4)}")')
+          edit(s,'    fun stitch(centreFile: File, firstFile: File, secondFile: File): Bitmap','''    private data class Candidate(val file:File,val alignment:Alignment,val sharpness:Double)
+              private fun sharpness(image:Mat):Double = Mats().use { m ->
+                  val gray=m.keep(Mat()); val small=m.keep(Mat())
+                  Imgproc.cvtColor(image,gray,Imgproc.COLOR_RGB2GRAY)
+                  val scale=min(1.0,800.0/max(gray.cols(),gray.rows()))
+                  Imgproc.resize(gray,small,Size(round(gray.cols()*scale),round(gray.rows()*scale)))
+                  val lap=m.keep(Mat()); Imgproc.Laplacian(small,lap,CvType.CV_64F)
+                  val mean=m.keep(MatOfDouble()); val sd=m.keep(MatOfDouble())
+                  Core.meanStdDev(lap,mean,sd); sd.toArray()[0].pow(2)
+              }
+              fun stitchCandidates(dir:File,log:(String)->Unit):Bitmap = Mats().use { outer ->
+                  val centre=read(File(dir,"centre.jpg"),outer)
+                  log("centre dimensions=${centre.cols()}x${centre.rows()} sharpness=${sharpness(centre)}")
+                  fun candidates(prefix:String):List<Candidate> {
+                      val result=mutableListOf<Candidate>()
+                      for(i in 1..3) {
+                          val file=File(dir,"${prefix}_$i.jpg")
+                          try {
+                              Mats().use { local ->
+                                  val side=read(file,local); val quality=sharpness(side)
+                                  val exif=androidx.exifinterface.media.ExifInterface(file.path)
+                                  log("${file.name} dimensions=${side.cols()}x${side.rows()} sharpness=$quality orientation=${exif.rotationDegrees} exposure=${exif.getAttribute(androidx.exifinterface.media.ExifInterface.TAG_EXPOSURE_TIME)} iso=${exif.getAttribute(androidx.exifinterface.media.ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY)}")
+                                  val alignment=runCatching { align(centre,side,outer,log,"ORB") }.getOrElse { e ->
+                                      log("${file.name} ORB rejected: ${e.message}")
+                                      align(centre,side,outer,log,"SIFT")
+                                  }
+                                  log("${file.name} accepted shift=${alignment.shift}")
+                                  result.add(Candidate(file,alignment,quality))
+                              }
+                          } catch(e:Exception) { log("${file.name} rejected: ${e.message}") }
+                      }
+                      return result.sortedByDescending { abs(it.alignment.shift) * min(1.0,sqrt(it.sharpness/60.0)) }
+                  }
+                  val left=candidates("left"); val right=candidates("right")
+                  log("accepted candidates left=${left.size} right=${right.size}")
+                  val pairs=left.flatMap { a -> right.filter { a.alignment.shift*it.alignment.shift<0 }.map { b -> a to b } }
+                      .sortedByDescending { (abs(it.first.alignment.shift)+abs(it.second.alignment.shift))*min(1.0,sqrt(min(it.first.sharpness,it.second.sharpness)/60.0)) }
+                  for((a,b) in pairs) {
+                      try {
+                          val result=renderPair(centre,a,b,log)
+                          log("selected ${a.file.name} + ${b.file.name}; output ${result.width}x${result.height}")
+                          return@use result
+                      } catch(e:Exception) { log("pair ${a.file.name}+${b.file.name} rejected: ${e.message}") }
+                  }
+                  error("No reliable wide image. Export diagnostics so we can check the original frames.")
+              }
+              private fun renderPair(centre:Mat,a:Candidate,b:Candidate,log:(String)->Unit):Bitmap = Mats().use { m ->
+                  val w=centre.cols(); val h=centre.rows()
+                  val canvas=m.keep(Mat(h,3*w,CvType.CV_8UC3,Scalar.all(0.0)))
+                  val coverage=m.keep(Mat(h,3*w,CvType.CV_8UC1,Scalar.all(0.0)))
+                  centre.copyTo(m.keep(canvas.submat(Rect(w,0,w,h))))
+                  m.keep(coverage.submat(Rect(w,0,w,h))).setTo(Scalar.all(255.0))
+                  val first=read(a.file,m); addSide(first,a.alignment,centre,canvas,coverage); m.drop(first)
+                  val second=read(b.file,m); addSide(second,b.alignment,centre,canvas,coverage); m.drop(second)
+                  val c=crop(coverage,w,h); log("crop=$c")
+                  val roi=m.keep(canvas.submat(Rect(c.x,c.y,c.w,c.h)))
+                  val flipped=m.keep(Mat()); Core.flip(roi,flipped,1)
+                  val rgba=m.keep(Mat()); Imgproc.cvtColor(flipped,rgba,Imgproc.COLOR_RGB2RGBA)
+                  Bitmap.createBitmap(c.w,c.h,Bitmap.Config.ARGB_8888).also { Utils.matToBitmap(rgba,it) }
+              }
+              fun stitch(centreFile: File, firstFile: File, secondFile: File): Bitmap''')
+          gradle=root/'app/build.gradle.kts'
+          edit(gradle,'versionCode = 2','versionCode = 3')
+          edit(gradle,'versionName = "0.2.0-alpha"','versionName = "0.3.0-alpha"')
+          (root/'app/src/test/java/com/selfiesweep/camera/GuidedSweepTest.kt').write_text('''package com.selfiesweep.camera
+          import org.junit.Assert.*
+          import org.junit.Test
+          class GuidedSweepTest {
+              @Test fun requiresThreeStableCheckpoints() {
+                  val s=GuidedSweep(); s.begin(Pose(0.0,0.0,0.0))
+                  for(i in 1..3) {
+                      val p=Pose(-12.0*i,0.0,0.0); val t=1000L*i
+                      assertFalse(s.update(p,t).ready)
+                      assertFalse(s.update(p,t+80).ready)
+                      assertTrue(s.update(p,t+250).ready)
+                      assertEquals(i==3,s.advance())
+                  }
+                  s.aim(SweepTracker.Direction.RIGHT)
+                  assertEquals(0,s.checkpoint)
+                  assertFalse(s.update(Pose(-12.0,0.0,0.0),5000).ready)
+              }
+              @Test fun rejectsOvershootAndTilt() {
+                  val s=GuidedSweep(); s.begin(Pose(0.0,0.0,0.0))
+                  assertFalse(s.update(Pose(-38.0,0.0,0.0),100).ready)
+                  assertFalse(s.update(Pose(-38.0,0.0,0.0),300).ready)
+                  assertFalse(s.update(Pose(-12.0,20.0,0.0),400).ready)
+                  assertFalse(s.update(Pose(-12.0,20.0,0.0),600).ready)
+              }
+          }
+          ''')
+          print('V0.3 prepared: 7 photographs, supported zoom, SIFT fallback, opt-in diagnostics and regression tests')
+          PYTHON
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
