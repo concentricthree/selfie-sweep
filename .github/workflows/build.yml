@@ -455,6 +455,203 @@ jobs:
           ''')
           print('V0.3 prepared: 7 photographs, supported zoom, SIFT fallback, opt-in diagnostics and regression tests')
           PYTHON
+      - name: Apply v0.4 continuous sweep and feathered alignment
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          root=Path('selfie-sweep-build')
+          src=root/'app/src/main/java/com/selfiesweep/camera'
+          def edit(p,old,new):
+              s=p.read_text()
+              if s.count(old)!=1: raise SystemExit(f'Unexpected source {p.name}: {old[:120]} count={s.count(old)}')
+              p.write_text(s.replace(old,new,1))
+          (src/'GuidedSweep.kt').write_text('''package com.selfiesweep.camera
+          import kotlin.math.abs
+          class GuidedSweep {
+              var checkpoint=0
+                  private set
+              private var origin:Pose?=null
+              private var side=SweepTracker.Direction.LEFT
+              private var previous:Pair<Pose,Long>?=null
+              private var pending:Double?=null
+              private val angles=mutableListOf<Double>()
+              data class Guide(val offset:Double,val progress:Float,val ready:Boolean,val message:String,val speed:Double)
+              fun begin(p:Pose) { origin=p; aim(SweepTracker.Direction.LEFT) }
+              fun aim(d:SweepTracker.Direction) { side=d; checkpoint=0; previous=null; pending=null; angles.clear() }
+              private fun covered():Boolean {
+                  val sorted=angles.sorted()
+                  return sorted.size>=4 && sorted.first()<=14.0 && sorted.last()>=34.0 &&
+                      sorted.zipWithNext().all { (a,b)->b-a<=16.0 }
+              }
+              fun advance():Boolean {
+                  pending?.let { angles.add(it) }
+                  pending=null; checkpoint++
+                  return covered()
+              }
+              fun update(p:Pose,now:Long):Guide {
+                  val o=origin ?: return Guide(0.0,0f,false,"Hold upright",0.0)
+                  val offset=SweepTracker.delta(p.heading,o.heading)
+                  val distance=offset*side.sign
+                  val old=previous; previous=p to now
+                  val dt=if(old==null) 0.0 else (now-old.second)/1000.0
+                  val speed=if(old==null||dt<=0||dt>0.5) 0.0 else abs(SweepTracker.delta(p.heading,old.first.heading))/dt
+                  val level=abs(p.elevation-o.elevation)<=16 && abs(SweepTracker.delta(p.tilt,o.tilt))<=16
+                  val fresh=angles.all { abs(it-distance)>=3.5 }
+                  val ready=pending==null && !covered() && checkpoint<14 && level && distance in 4.0..46.0 && fresh
+                  if(ready) pending=distance
+                  val far=angles.maxOrNull() ?: 0.0
+                  val missingNear=angles.none { it<=14.0 }
+                  val direction=side.name.lowercase()
+                  val message=when {
+                      !level -> "Keep the phone upright"
+                      distance>46 -> "Sweep back slowly"
+                      far>=34 && !covered() -> "Sweep back to fill gaps"
+                      missingNear && distance>17 -> "Return towards centre"
+                      speed>38 -> "Sweep a little slower"
+                      else -> "Slowly sweep $direction"
+                  }
+                  return Guide(offset,if(covered()) 1f else minOf(.98f,(far/36.0).toFloat().coerceIn(0f,1f)),ready,message,speed)
+              }
+          }
+          ''')
+          a=src/'MainActivity.kt'
+          edit(a,'version=0.3.0-alpha','version=0.4.0-alpha')
+          edit(a,'detail.text="Frame ${tracker.checkpoint+1} of 3 · Hold briefly at each marker"','detail.text="${tracker.checkpoint} frames captured · Keep sweeping steadily"')
+          edit(a,'val g = tracker.update(p,poseTime)','val g = tracker.update(p,poseTime)')
+          edit(a,'if (next != State.CENTER) root.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)','if (next == State.CENTER) root.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)')
+          edit(a,'if (next == State.CENTER) root.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)\n                when(next)','when(next)')
+          edit(a,'if(tracker.advance()) { tracker.aim(SweepTracker.Direction.RIGHT); change(State.RIGHT); timeout(State.RIGHT,token) }','if(tracker.advance()) { root.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY); tracker.aim(SweepTracker.Direction.RIGHT); change(State.RIGHT); timeout(State.RIGHT,token) }')
+          edit(a,'if(tracker.advance()) process(dir,token)','if(tracker.advance()) { root.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY); process(dir,token) }')
+          edit(a,'val sweeping=next==State.LEFT || next==State.RIGHT','val sweeping=next in listOf(State.LEFT,State.LEFT_SHOT,State.RIGHT,State.RIGHT_SHOT)')
+          edit(a,'progress.isIndeterminate=next==State.PROCESSING; progress.progress=0','progress.isIndeterminate=next==State.PROCESSING; if(!sweeping) progress.progress=0')
+          edit(a,'State.LEFT_SHOT->"Capturing left…"','State.LEFT_SHOT->"Slowly sweep left"')
+          edit(a,'State.RIGHT_SHOT->"Capturing right…"','State.RIGHT_SHOT->"Slowly sweep right"')
+          edit(a,'State.LEFT,State.RIGHT->"Turn the phone in place. Pause briefly when it captures."','State.LEFT,State.LEFT_SHOT,State.RIGHT,State.RIGHT_SHOT->"Rotate smoothly without stopping. Keep your arms steady."')
+          edit(a,'State.PROCESSING->"Checking overlap and aligning seven photographs"','State.PROCESSING->"Selecting sharp frames and blending edges"')
+          edit(a,'} else if(state==State.LEFT || state==State.RIGHT) {','} else if(state in listOf(State.LEFT,State.LEFT_SHOT,State.RIGHT,State.RIGHT_SHOT)) {')
+          edit(a,'val sign=if(state==State.LEFT) -1 else 1','val sign=if(state==State.LEFT || state==State.LEFT_SHOT) -1 else 1')
+          edit(a,'if(tracker.advance())','if(tracker.advance())') if False else None
+          s=src/'Stitcher.kt'
+          edit(s,'featureMode:String="ORB"): Alignment','featureMode:String="ORB", minShift:Double=.065): Alignment')
+          edit(s,'abs(shift) !in (w*.065)..(w*.85)','abs(shift) !in (w*minShift)..(w*.85)')
+          # Blend only a narrow peripheral strip; the subject in the central area is untouched.
+          edit(s,'src.copyTo(dst, vm); vm.copyTo(cm)','''src.copyTo(dst, vm); vm.copyTo(cm)
+                  val feather=max(2,(w*.075).toInt())
+                  val seamX=if(a.shift<0) w else 2*w-feather
+                  val strip=Rect(seamX,0,feather,h)
+                  val sideStrip=m.keep(warped.submat(strip)); val destStrip=m.keep(canvas.submat(strip))
+                  val validStrip=m.keep(valid.submat(strip))
+                  val mixed=m.keep(Mat())
+                  for(col in 0 until feather) {
+                      val t=col.toDouble()/(feather-1)
+                      val alpha=if(a.shift<0) 1.0-t else t
+                      val sc=m.keep(sideStrip.col(col)); val dc=m.keep(destStrip.col(col)); val maskCol=m.keep(validStrip.col(col))
+                      Core.addWeighted(sc,alpha,dc,1.0-alpha,0.0,mixed)
+                      mixed.copyTo(dc,maskCol)
+                      m.drop(maskCol); m.drop(dc); m.drop(sc)
+                  }''')
+          # Replace candidate loop: rank by sharpness and extension; try adjacent accepted frames
+          # when a direct registration to the centre fails.
+          q=s.read_text()
+          start=q.index('        fun candidates(prefix:String):List<Candidate>')
+          end=q.index('        val left=candidates("left");',start)
+          q=q[:start]+'''        fun candidates(prefix:String):List<Candidate> {
+                      val result=mutableListOf<Candidate>()
+                      val files=dir.listFiles().orEmpty().filter { it.name.startsWith(prefix+"_") && it.extension=="jpg" }
+                          .sortedBy { it.nameWithoutExtension.substringAfterLast('_').toIntOrNull() ?: 999 }
+                      log("$prefix captured frames=${files.size}")
+                      for(file in files) {
+                          try {
+                              Mats().use { local ->
+                                  val side=read(file,local); val quality=sharpness(side)
+                                  val exif=androidx.exifinterface.media.ExifInterface(file.path)
+                                  log("${file.name} dimensions=${side.cols()}x${side.rows()} sharpness=$quality orientation=${exif.rotationDegrees} exposure=${exif.getAttribute(androidx.exifinterface.media.ExifInterface.TAG_EXPOSURE_TIME)} iso=${exif.getAttribute(androidx.exifinterface.media.ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY)}")
+                                  if(quality<12.0) error("Severe blur")
+                                  fun match(anchor:Mat, minShift:Double):Alignment? {
+                                      for(mode in listOf("ORB","SIFT")) {
+                                          try { return align(anchor,side,local,log,mode,minShift) }
+                                          catch(e:Exception) { log("${file.name} $mode rejected: ${e.message}") }
+                                      }
+                                      return null
+                                  }
+                                  var alignment=match(centre,.025)
+                                  var method="direct"
+                                  if(alignment==null) {
+                                      val index=file.nameWithoutExtension.substringAfterLast('_').toIntOrNull() ?: 0
+                                      val anchors=result.sortedBy { abs((it.file.nameWithoutExtension.substringAfterLast('_').toIntOrNull() ?: 0)-index) }.take(2)
+                                      for(anchor in anchors) {
+                                          val adjacent=read(anchor.file,local)
+                                          val relative=match(adjacent,.012)
+                                          local.drop(adjacent)
+                                          if(relative==null) continue
+                                          val composed=local.keep(Mat()); val empty=local.keep(Mat())
+                                          Core.gemm(anchor.alignment.h,relative.h,1.0,empty,0.0,composed)
+                                          val w=centre.cols().toDouble(); val h=centre.rows().toDouble()
+                                          val points=local.keep(MatOfPoint2f(Point(0.0,0.0),Point(w,0.0),Point(w,h),Point(0.0,h),Point(w/2,h/2)))
+                                          val projected=local.keep(MatOfPoint2f()); Core.perspectiveTransform(points,projected,composed)
+                                          val p=projected.toArray()
+                                          if(p.size!=5 || p.any { !it.x.isFinite() || !it.y.isFinite() }) continue
+                                          val shift=p[4].x-w/2
+                                          val crosses=(0..3).map { i ->
+                                              val a=p[i]; val b=p[(i+1)%4]; val c=p[(i+2)%4]
+                                              (b.x-a.x)*(c.y-b.y)-(b.y-a.y)*(c.x-b.x)
+                                          }
+                                          if(shift*anchor.alignment.shift<=0 || abs(shift) !in (w*.025)..(w*.95) ||
+                                              abs(p[4].y-h/2)>h*.22 || !crosses.all { it>0 } ||
+                                              p.take(4).any { it.x !in (-w)..(2*w) || it.y !in (-h)..(2*h) }) continue
+                                          alignment=Alignment(composed,shift)
+                                          method="via ${anchor.file.name}"
+                                          break
+                                      }
+                                  }
+                                  val accepted=alignment ?: error("No reliable direct or neighbouring alignment")
+                                  log("${file.name} accepted shift=${accepted.shift} method=$method")
+                                  result.add(Candidate(file,Alignment(outer.keep(accepted.h.clone()),accepted.shift),quality))
+                              }
+                          } catch(e:Exception) { log("${file.name} rejected: ${e.message}") }
+                      }
+                      return result.sortedByDescending { abs(it.alignment.shift) * min(1.0,sqrt(it.sharpness/60.0)) }.take(4)
+                  }
+          '''+q[end:]
+          s.write_text(q)
+          edit(s,'for((a,b) in pairs) {','for((a,b) in pairs.take(8)) {')
+          gradle=root/'app/build.gradle.kts'
+          edit(gradle,'versionCode = 3','versionCode = 4')
+          edit(gradle,'versionName = "0.3.0-alpha"','versionName = "0.4.0-alpha"')
+          (root/'app/src/test/java/com/selfiesweep/camera/GuidedSweepTest.kt').write_text('''package com.selfiesweep.camera
+          import org.junit.Assert.*
+          import org.junit.Test
+          class GuidedSweepTest {
+              @Test fun continuousWithoutHolding() {
+                  val s=GuidedSweep(); s.begin(Pose(0.0,0.0,0.0))
+                  for((i,angle) in listOf(5.0,12.0,20.0,28.0,36.0).withIndex()) {
+                      assertTrue(s.update(Pose(-angle,0.0,0.0),100L+i*160).ready)
+                      assertEquals(i==4,s.advance())
+                  }
+                  s.aim(SweepTracker.Direction.RIGHT)
+                  assertEquals(0,s.checkpoint)
+                  assertFalse(s.update(Pose(-12.0,0.0,0.0),5000).ready)
+              }
+              @Test fun fillsGapsBeforeCompleting() {
+                  val s=GuidedSweep(); s.begin(Pose(0.0,0.0,0.0))
+                  for((i,angle) in listOf(5.0,10.0,36.0,40.0,22.0).withIndex()) {
+                      assertTrue(s.update(Pose(-angle,0.0,0.0),100L+i*160).ready)
+                      assertEquals(i==4,s.advance())
+                  }
+              }
+              @Test fun rejectsTiltAndDuplicateAngles() {
+                  val s=GuidedSweep(); s.begin(Pose(0.0,0.0,0.0))
+                  assertFalse(s.update(Pose(-12.0,20.0,0.0),100).ready)
+                  assertTrue(s.update(Pose(-12.0,0.0,0.0),200).ready)
+                  assertFalse(s.advance())
+                  assertFalse(s.update(Pose(-13.0,0.0,0.0),300).ready)
+              }
+          }
+          ''')
+          print('V0.4 continuous sweep and feathered alignment prepared')
+          PYTHON
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
