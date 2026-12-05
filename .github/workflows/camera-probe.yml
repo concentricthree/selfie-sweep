@@ -209,7 +209,7 @@ jobs:
                   switch(e) {
                       case CameraExtensionCharacteristics.EXTENSION_NIGHT: return "Night";
                       case CameraExtensionCharacteristics.EXTENSION_HDR: return "HDR";
-                      case CameraExtensionCharacteristics.EXTENSION_AUTO: return "Auto";
+                      case CameraExtensionCharacteristics.EXTENSION_AUTOMATIC: return "Auto";
                       case CameraExtensionCharacteristics.EXTENSION_BOKEH: return "Bokeh";
                       case CameraExtensionCharacteristics.EXTENSION_FACE_RETOUCH: return "Face retouch";
                       default: return "Extension "+e;
@@ -448,7 +448,7 @@ jobs:
                           @Override public void onCaptureFailed(CameraExtensionSession s,CaptureRequest r) {
                               if(token==generation&&serial==captureNumber){busy=false;take.setEnabled(true);log("extension capture failed");state("Extension capture failed");}
                           }
-                          @Override public void onCaptureResultAvailable(CameraExtensionSession s,CaptureRequest r,TotalCaptureResult result) {
+                          @android.annotation.TargetApi(33) @Override public void onCaptureResultAvailable(CameraExtensionSession s,CaptureRequest r,TotalCaptureResult result) {
                               if(token==generation)log("extension result #"+serial+" zoom="+result.get(CaptureResult.CONTROL_ZOOM_RATIO)+" crop="+result.get(CaptureResult.SCALER_CROP_REGION)+" exposureNs="+result.get(CaptureResult.SENSOR_EXPOSURE_TIME)+" iso="+result.get(CaptureResult.SENSOR_SENSITIVITY));
                           }
                       });
