@@ -753,6 +753,582 @@ jobs:
           test.write_text(test.read_text().replace('100L+i*160','100L+i*480').replace('listOf(5.0,10.0,36.0,40.0,22.0)','listOf(5.0,10.0,34.0,38.0,22.0)'))
           print('V0.4.1 low-light guidance and bounded ECC fallback prepared')
           PYTHON
+      - name: Apply V0.5 adaptive native camera, streamlined capture and balanced stitching
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          root=Path('selfie-sweep-build')
+          src=root/'app/src/main/java/com/selfiesweep/camera'
+          def edit(p,old,new):
+              s=p.read_text()
+              if s.count(old)!=1: raise SystemExit(f'V0.5 unexpected source {p.name}: {old[:120]} count={s.count(old)}')
+              p.write_text(s.replace(old,new,1))
+          (src/'CameraGeometry.java').write_text('''package com.selfiesweep.camera;
+          public final class CameraGeometry {
+              private CameraGeometry() {}
+              public static double field(double width,double focal,double zoom) {
+                  if(!Double.isFinite(width)||!Double.isFinite(focal)||!Double.isFinite(zoom)||width<=0||focal<=0||zoom<=0) return 0;
+                  return Math.toDegrees(2*Math.atan(width/(2*focal*zoom)));
+              }
+              public static int balancedExtension(int left,int right) {
+                  return Math.max(0,Math.min(left,right));
+              }
+          }
+          ''')
+          (src/'WideCamera.java').write_text('''package com.selfiesweep.camera;
+
+          import android.Manifest;
+          import android.annotation.SuppressLint;
+          import android.content.Context;
+          import android.content.pm.PackageManager;
+          import android.graphics.ImageFormat;
+          import android.graphics.Rect;
+          import android.graphics.SurfaceTexture;
+          import android.hardware.camera2.*;
+          import android.hardware.camera2.params.*;
+          import android.media.Image;
+          import android.media.ImageReader;
+          import android.os.*;
+          import android.util.*;
+          import android.view.*;
+          import android.widget.FrameLayout;
+          import java.io.*;
+          import java.nio.ByteBuffer;
+          import java.util.*;
+          import java.util.concurrent.*;
+
+          /** Camera2 physical-stream selection with a public logical-camera fallback.
+           *  All state and callbacks are confined to the main looper. Disk I/O is separate.
+           */
+          public final class WideCamera implements AutoCloseable {
+              public interface Listener {
+                  void ready(String description);
+                  void unavailable(String reason);
+              }
+              public interface Shot { void complete(String error); }
+              private static final class Candidate {
+                  final String id, physical;
+                  final CameraCharacteristics logical, sensor;
+                  final Size jpeg, live;
+                  final float zoom;
+                  final double fov;
+                  Candidate(String id,String physical,CameraCharacteristics logical,CameraCharacteristics sensor,
+                            Size jpeg,Size live,float zoom,double fov) {
+                      this.id=id;this.physical=physical;this.logical=logical;this.sensor=sensor;
+                      this.jpeg=jpeg;this.live=live;this.zoom=zoom;this.fov=fov;
+                  }
+                  String label() {return "Camera2 "+id+(physical==null?"":" physical="+physical)+" zoom="+zoom+" estimatedHorizontalFov="+String.format(Locale.US,"%.1f",fov)+" JPEG="+jpeg;}
+              }
+              private final Context context;
+              private final TextureView view;
+              private final CameraManager manager;
+              private final Listener listener;
+              private final Handler main=new Handler(Looper.getMainLooper());
+              private final ExecutorService io=Executors.newSingleThreadExecutor();
+              private final List<Candidate> candidates=new ArrayList<>();
+              private CameraDevice device;
+              private CameraCaptureSession session;
+              private ImageReader reader;
+              private Surface surface;
+              private Candidate selected;
+              private int index, epoch;
+              private boolean closed,ready,started;
+              private Shot pending;
+              private File pendingFile;
+              private long serial;
+              private long lastTimestamp;
+              private boolean centreDone;
+              private final StringBuilder attempts=new StringBuilder();
+              public WideCamera(Context context,TextureView view,Listener listener) {
+                  this.context=context;this.view=view;this.listener=listener;
+                  manager=(CameraManager)context.getSystemService(Context.CAMERA_SERVICE);
+              }
+              public boolean isReady(){return ready&&!closed&&session!=null;}
+              private static boolean contains(int[] list,int value){
+                  if(list!=null)for(int x:list)if(x==value)return true;return false;
+              }
+              private static long area(Size s){return (long)s.getWidth()*s.getHeight();}
+              private static Size choose(Size[] list,double aspect,boolean preview) {
+                  if(list==null||list.length==0)return null;
+                  List<Size> options=new ArrayList<>();
+                  for(Size s:list)if(!preview||Math.max(s.getWidth(),s.getHeight())<=1920)options.add(s);
+                  if(options.isEmpty())options.addAll(Arrays.asList(list));
+                  options.sort((a,b)->{
+                      double da=Math.abs((double)a.getWidth()/a.getHeight()-aspect);
+                      double db=Math.abs((double)b.getWidth()/b.getHeight()-aspect);
+                      int d=Long.compare(Math.round(da*100),Math.round(db*100));
+                      return d!=0?d:Long.compare(area(b),area(a));
+                  });
+                  return options.get(0);
+              }
+              private void add(String id,String physical,CameraCharacteristics logical,CameraCharacteristics c) {
+                  StreamConfigurationMap map=c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+                  if(map==null)return;
+                  Rect active=c.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
+                  if(active==null||active.width()<=0||active.height()<=0)return;
+                  Size jpeg=choose(map.getOutputSizes(ImageFormat.JPEG),(double)active.width()/active.height(),false);
+                  if(jpeg==null)return;
+                  Size live=choose(map.getOutputSizes(SurfaceTexture.class),(double)jpeg.getWidth()/jpeg.getHeight(),true);
+                  if(live==null)return;
+                  float zoom=1;
+                  if(physical==null&&Build.VERSION.SDK_INT>=30){
+                      Range<Float> r=c.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
+                      if(r!=null)zoom=r.getLower();
+                  }
+                  Integer rotation=c.get(CameraCharacteristics.SENSOR_ORIENTATION);
+                  boolean portrait=rotation!=null&&rotation%180!=0;
+                  // Allow for crop to the chosen stream's aspect ratio.
+                  double cropW=Math.min(active.width(),active.height()*(double)jpeg.getWidth()/jpeg.getHeight());
+                  double cropH=Math.min(active.height(),active.width()*(double)jpeg.getHeight()/jpeg.getWidth());
+                  float[] k=c.get(CameraCharacteristics.LENS_INTRINSIC_CALIBRATION);
+                  double fov=0;
+                  if(k!=null&&k.length>=2) fov=CameraGeometry.field(portrait?cropH:cropW,portrait?k[1]:k[0],zoom);
+                  if(fov==0){
+                      SizeF mm=c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
+                      Size pixels=c.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE);
+                      float[] focal=c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
+                      if(mm!=null&&pixels!=null&&focal!=null&&focal.length>0)
+                          fov=CameraGeometry.field(portrait?mm.getHeight()*cropH/pixels.getHeight():mm.getWidth()*cropW/pixels.getWidth(),focal[0],zoom);
+                  }
+                  candidates.add(new Candidate(id,physical,logical,c,jpeg,live,zoom,fov));
+              }
+              public void start() {
+                  if(closed||started)return;
+                  started=true;
+                  try{
+                      for(String id:manager.getCameraIdList()){
+                          CameraCharacteristics c=manager.getCameraCharacteristics(id);
+                          if(!Objects.equals(c.get(CameraCharacteristics.LENS_FACING),CameraCharacteristics.LENS_FACING_FRONT))continue;
+                          try{add(id,null,c,c);}catch(Exception ex){attempts.append(id).append(": ").append(ex).append("; ");}
+                          for(String p:c.getPhysicalCameraIds()){
+                              try{add(id,p,c,manager.getCameraCharacteristics(p));}
+                              catch(Exception ex){attempts.append(p).append(": ").append(ex).append("; ");}
+                          }
+                      }
+                      // Metadata is a coverage estimate, not a measured optical guarantee.
+                      // Within half a degree, favour the higher-resolution physical stream.
+                      candidates.sort((a,b)->{
+                          int f=Long.compare(Math.round(b.fov*2),Math.round(a.fov*2));
+                          if(f!=0)return f;
+                          int p=Boolean.compare(b.physical!=null,a.physical!=null);
+                          return p!=0?p:Long.compare(area(b.jpeg),area(a.jpeg));
+                      });
+                  }catch(Exception ex){listener.unavailable(ex.toString());return;}
+                  if(candidates.isEmpty()){listener.unavailable("No usable front streams");return;}
+                  view.setSurfaceTextureListener(new TextureView.SurfaceTextureListener(){
+                      public void onSurfaceTextureAvailable(SurfaceTexture t,int w,int h){tryNext();}
+                      public void onSurfaceTextureSizeChanged(SurfaceTexture t,int w,int h){}
+                      public boolean onSurfaceTextureDestroyed(SurfaceTexture t){releaseCamera();return true;}
+                      public void onSurfaceTextureUpdated(SurfaceTexture t){}
+                  });
+                  if(view.isAvailable())tryNext();
+              }
+              @SuppressLint("MissingPermission")
+              private void tryNext() {
+                  if(closed||!view.isAvailable())return;
+                  releaseCamera();
+                  if(index>=candidates.size()){listener.unavailable("Native streams unavailable: "+attempts);return;}
+                  selected=candidates.get(index++);
+                  Candidate mode=selected;int token=epoch;
+                  if(context.checkSelfPermission(Manifest.permission.CAMERA)!=PackageManager.PERMISSION_GRANTED){listener.unavailable("Camera permission missing");return;}
+                  try{
+                      manager.openCamera(mode.id,new CameraDevice.StateCallback(){
+                          public void onOpened(CameraDevice c){
+                              if(closed||token!=epoch){c.close();return;}
+                              device=c;configure(mode,token);
+                          }
+                          public void onDisconnected(CameraDevice c){c.close();if(token==epoch)failed("Camera disconnected");}
+                          public void onError(CameraDevice c,int e){c.close();if(token==epoch)failed("Camera error "+e);}
+                      },main);
+                      main.postDelayed(()->{if(!closed&&token==epoch&&!ready)failed("Session startup timeout");},8000);
+                  }catch(Exception ex){failed("Open: "+ex);}
+              }
+              private void failed(String why){
+                  if(closed)return;
+                  attempts.append(selected==null?"":selected.label()).append(": ").append(why).append("; ");
+                  if(ready){releaseCamera();listener.unavailable(why);return;}
+                  releaseCamera();
+                  main.postDelayed(this::tryNext,250);
+              }
+              private void configure(Candidate mode,int token){
+                  try{
+                      SurfaceTexture texture=view.getSurfaceTexture();
+                      if(texture==null)throw new IOException("Preview unavailable");
+                      texture.setDefaultBufferSize(mode.live.getWidth(),mode.live.getHeight());
+                      Integer angle=mode.sensor.get(CameraCharacteristics.SENSOR_ORIENTATION);
+                      boolean portrait=angle==null||angle%180!=0;
+                      double ratio=portrait?(double)mode.live.getHeight()/mode.live.getWidth():(double)mode.live.getWidth()/mode.live.getHeight();
+                      View parent=(View)view.getParent();
+                      parent.post(()->{
+                          if(closed||token!=epoch)return;
+                          int fw=parent.getWidth(),fh=parent.getHeight();
+                          if(fw>0&&fh>0){
+                              int w=Math.min(fw,(int)(fh*ratio));int h=(int)(w/ratio);
+                              view.setLayoutParams(new FrameLayout.LayoutParams(w,h,Gravity.CENTER));
+                          }
+                          view.setScaleX(-1f);
+                      });
+                      surface=new Surface(texture);
+                      reader=ImageReader.newInstance(mode.jpeg.getWidth(),mode.jpeg.getHeight(),ImageFormat.JPEG,2);
+                      reader.setOnImageAvailableListener(r->receive(r,token),main);
+                      OutputConfiguration p=new OutputConfiguration(surface), j=new OutputConfiguration(reader.getSurface());
+                      if(mode.physical!=null){p.setPhysicalCameraId(mode.physical);j.setPhysicalCameraId(mode.physical);}
+                      CameraDevice current=device;
+                      SessionConfiguration cfg=new SessionConfiguration(SessionConfiguration.SESSION_REGULAR,Arrays.asList(p,j),r->main.post(r),new CameraCaptureSession.StateCallback(){
+                          public void onConfigured(CameraCaptureSession s){
+                              if(closed||token!=epoch){s.close();return;}
+                              session=s;
+                              try{
+                                  CaptureRequest.Builder b=builder(current,CameraDevice.TEMPLATE_PREVIEW,mode);
+                                  b.addTarget(surface);controls(b,mode,false);
+                                  s.setRepeatingRequest(b.build(),new CameraCaptureSession.CaptureCallback(){
+                                      public void onCaptureCompleted(CameraCaptureSession ss,CaptureRequest rq,TotalCaptureResult result){
+                                          if(closed||token!=epoch||ready)return;
+                                          ready=true;
+                                          listener.ready(mode.label()+" actualZoom="+(Build.VERSION.SDK_INT>=30?result.get(CaptureResult.CONTROL_ZOOM_RATIO):"unknown")+" crop="+result.get(CaptureResult.SCALER_CROP_REGION)+" activePhysical="+result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)+" failedAttempts="+attempts);
+                                      }
+                                  },main);
+                              }catch(Exception ex){failed("Preview: "+ex);}
+                          }
+                          public void onConfigureFailed(CameraCaptureSession s){s.close();if(token==epoch)failed("Unsupported stream combination");}
+                      });
+                      current.createCaptureSession(cfg);
+                  }catch(Exception ex){failed("Configure: "+ex);}
+              }
+              private CaptureRequest.Builder builder(CameraDevice d,int template,Candidate mode)throws CameraAccessException{
+                  return mode.physical==null?d.createCaptureRequest(template):d.createCaptureRequest(template,Collections.singleton(mode.physical));
+              }
+              private void controls(CaptureRequest.Builder b,Candidate mode,boolean centre){
+                  CameraCharacteristics c=mode.logical;
+                  b.set(CaptureRequest.CONTROL_MODE,CaptureRequest.CONTROL_MODE_AUTO);
+                  b.set(CaptureRequest.CONTROL_AE_MODE,CaptureRequest.CONTROL_AE_MODE_ON);
+                  b.set(CaptureRequest.CONTROL_AWB_MODE,CaptureRequest.CONTROL_AWB_MODE_AUTO);
+                  if(contains(c.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES),CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE))
+                      b.set(CaptureRequest.CONTROL_AF_MODE,CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
+                  if(Build.VERSION.SDK_INT>=30&&mode.physical==null&&c.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)!=null)
+                      b.set(CaptureRequest.CONTROL_ZOOM_RATIO,mode.zoom);
+                  int[] distortion=c.get(CameraCharacteristics.DISTORTION_CORRECTION_AVAILABLE_MODES);
+                  if(contains(distortion,CaptureRequest.DISTORTION_CORRECTION_MODE_FAST))
+                      b.set(CaptureRequest.DISTORTION_CORRECTION_MODE,CaptureRequest.DISTORTION_CORRECTION_MODE_FAST);
+                  else if(contains(distortion,CaptureRequest.DISTORTION_CORRECTION_MODE_HIGH_QUALITY))
+                      b.set(CaptureRequest.DISTORTION_CORRECTION_MODE,CaptureRequest.DISTORTION_CORRECTION_MODE_HIGH_QUALITY);
+                  int nr=centre?CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY:CaptureRequest.NOISE_REDUCTION_MODE_FAST;
+                  int[] noise=c.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES);
+                  if(contains(noise,nr))b.set(CaptureRequest.NOISE_REDUCTION_MODE,nr);
+                  else if(contains(noise,CaptureRequest.NOISE_REDUCTION_MODE_FAST))b.set(CaptureRequest.NOISE_REDUCTION_MODE,CaptureRequest.NOISE_REDUCTION_MODE_FAST);
+                  if(contains(c.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES),CaptureRequest.EDGE_MODE_FAST))b.set(CaptureRequest.EDGE_MODE,CaptureRequest.EDGE_MODE_FAST);
+              }
+              public void capture(File file,boolean centre,Shot callback){
+                  if(!isReady()||pending!=null){callback.complete("Camera not ready");return;}
+                  if(centre)centreDone=false;
+                  pending=callback;pendingFile=file;long shot=++serial;int token=epoch;
+                  lastTimestamp=0;
+                  try{
+                      CaptureRequest.Builder b=builder(device,CameraDevice.TEMPLATE_STILL_CAPTURE,selected);
+                      b.addTarget(reader.getSurface());controls(b,selected,centre);
+                      Integer angle=selected.sensor.get(CameraCharacteristics.SENSOR_ORIENTATION);
+                      b.set(CaptureRequest.JPEG_ORIENTATION,angle==null?270:angle);
+                      b.set(CaptureRequest.JPEG_QUALITY,(byte)95);
+                      session.capture(b.build(),new CameraCaptureSession.CaptureCallback(){
+                          public void onCaptureStarted(CameraCaptureSession s,CaptureRequest r,long timestamp,long frameNumber){
+                              if(token==epoch&&shot==serial)lastTimestamp=timestamp;
+                          }
+                          public void onCaptureFailed(CameraCaptureSession s,CaptureRequest r,CaptureFailure f){
+                              if(token==epoch&&shot==serial)finish("Capture failed "+f.getReason());
+                          }
+                      },main);
+                      main.postDelayed(()->{if(token==epoch&&shot==serial&&pending!=null){finish("Capture timed out");releaseCamera();}},9000);
+                  }catch(Exception ex){finish(ex.toString());}
+              }
+              private void receive(ImageReader r,int token){
+                  if(closed||token!=epoch)return;
+                  byte[] data;
+                  try(Image image=r.acquireNextImage()){
+                      if(image==null||pending==null)return;
+                      if(lastTimestamp!=0&&image.getTimestamp()!=lastTimestamp)return;
+                      ByteBuffer buf=image.getPlanes()[0].getBuffer();data=new byte[buf.remaining()];buf.get(data);
+                  }catch(Exception ex){finish(ex.toString());return;}
+                  final File file=pendingFile;final long shot=serial;
+                  try{
+                      io.execute(()->{
+                          String err=null;
+                          try(FileOutputStream out=new FileOutputStream(file)){out.write(data);}
+                          catch(Exception ex){err=ex.toString();}
+                          final String error=err;
+                          main.post(()->{
+                              if(closed||token!=epoch||shot!=serial){file.delete();return;}
+                              finish(error);
+                          });
+                      });
+                  }catch(RejectedExecutionException ex){finish(ex.toString());}
+              }
+              private void finish(String error){
+                  Shot cb=pending;pending=null;pendingFile=null;
+                  if(cb!=null)cb.complete(error);
+              }
+              private void releaseCamera(){
+                  epoch++;ready=false;
+                  pending=null;pendingFile=null;
+                  if(session!=null){session.close();session=null;}
+                  if(device!=null){device.close();device=null;}
+                  if(reader!=null){reader.close();reader=null;}
+                  if(surface!=null){surface.release();surface=null;}
+              }
+              @Override public void close(){
+                  if(closed)return;
+                  closed=true;releaseCamera();view.setSurfaceTextureListener(null);io.shutdown();
+              }
+          }
+          ''')
+          a=src/'MainActivity.kt'
+          edit(a,'private var cameraStarted = false','''private var cameraStarted = false
+              private var foreground = false
+              private var startingCamera = false
+              private var cameraEpoch = 0L
+              private var nativeCamera: WideCamera? = null
+              private var preferFallback = false
+              private lateinit var nativePreview: android.view.TextureView
+              private lateinit var settings: TextView
+              private lateinit var shareButton: TextView
+              private var savedUri: android.net.Uri? = null
+              private var centreOnly = false
+              private val prefs by lazy { getSharedPreferences("selfie_settings",MODE_PRIVATE) }''')
+          edit(a,'super.onResume(); pose = null','super.onResume(); foreground=true; pose = null')
+          edit(a,'rotation?.let { sensors.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }','''rotation?.let { sensors.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
+                  preferFallback=prefs.getBoolean("compatibility",false)
+                  if(!cameraStarted && !startingCamera && state in listOf(State.READY,State.LOADING)) startCamera()''')
+          edit(a,'sensors.unregisterListener(this)','sensors.unregisterListener(this); foreground=false')
+          edit(a,'super.onPause()','stopCamera(); super.onPause()')
+          edit(a,'generation++; provider?.unbindAll(); handler.removeCallbacksAndMessages(null)','generation++; stopCamera(); handler.removeCallbacksAndMessages(null)')
+          q=a.read_text()
+          start=q.index('    private fun startCamera() {')
+          end=q.index('    private fun begin() {',start)
+          old=q[start:end]
+          # Keep the established CameraX bind/zoom path, guarded by a lifecycle token.
+          fallback=old[old.index('        val future=ProcessCameraProvider'):old.index('    private fun stopCamera()')]
+          fallback=fallback.replace('if (isDestroyed) return@addListener','if (isDestroyed || !foreground || cameraEpoch!=epoch) return@addListener')
+          fallback=fallback.replace('if(isDestroyed || capture!==shot) return@addListener','if(isDestroyed || !foreground || cameraEpoch!=epoch || capture!==shot) return@addListener')
+          fallback=fallback.replace('cameraStarted=true; change(State.READY)','cameraStarted=true; startingCamera=false; change(State.READY)')
+          fallback=fallback.replace('cameraStarted=false; capture=null; fail','cameraStarted=false; startingCamera=false; capture=null; fail')
+          q=q[:start]+'''    private fun startCamera() {
+                  if(isDestroyed || !engineReady || rotation==null || !foreground) return
+                  if(ContextCompat.checkSelfPermission(this,Manifest.permission.CAMERA)!=PackageManager.PERMISSION_GRANTED) {
+                      permission.launch(Manifest.permission.CAMERA); return
+                  }
+                  if(cameraStarted && (nativeCamera?.isReady==true || capture!=null)) { change(State.READY); return }
+                  if(startingCamera)return
+                  startingCamera=true
+                  val epoch=++cameraEpoch
+                  change(State.LOADING)
+                  if(preferFallback || prefs.getBoolean("compatibility",false)){ startFallback(epoch); return }
+                  nativePreview.visibility=View.VISIBLE;preview.visibility=View.INVISIBLE
+                  val engine=WideCamera(this,nativePreview,object:WideCamera.Listener {
+                      override fun ready(description:String) {
+                          if(isDestroyed || !foreground || cameraEpoch!=epoch)return
+                          cameraSummary=description; cameraStarted=true; startingCamera=false; change(State.READY)
+                      }
+                      override fun unavailable(reason:String) {
+                          if(isDestroyed || !foreground || cameraEpoch!=epoch)return
+                          cameraSummary=reason
+                          nativeCamera?.close();nativeCamera=null
+                          if(state in listOf(State.CENTER,State.LEFT,State.LEFT_SHOT,State.RIGHT,State.RIGHT_SHOT)){
+                              preferFallback=true;fail("Camera interrupted. Retake with compatibility camera.");return
+                          }
+                          startFallback(epoch)
+                      }
+                  })
+                  nativeCamera=engine;engine.start()
+              }
+              private fun startFallback(epoch:Long) {
+                  if(!foreground || isDestroyed || cameraEpoch!=epoch)return
+                  nativePreview.visibility=View.INVISIBLE;preview.visibility=View.VISIBLE
+          '''+fallback+'''    private fun stopCamera() {
+                  cameraEpoch++; nativeCamera?.close(); nativeCamera=null
+                  provider?.unbindAll(); cameraStarted=false; startingCamera=false; capture=null
+              }
+          '''+q[end:]
+          # Python multiline replacement must preserve the Kotlin function's indentation only cosmetically.
+          a.write_text(q)
+          edit(a,'if(preview.previewStreamState.value!=PreviewView.StreamState.STREAMING)','if(nativeCamera?.isReady!=true && preview.previewStreamState.value!=PreviewView.StreamState.STREAMING)')
+          edit(a,'tracker.begin(p); saved=false; take(State.CENTER)','tracker.begin(p); saved=false; savedUri=null; centreOnly=false; take(State.CENTER)')
+          q=a.read_text()
+          start=q.index('    private fun take(next: State)')
+          end=q.index('    private fun timeout(',start)
+          q=q[:start]+'''    private fun take(next: State) {
+                  val dir=directory ?: return fail("Could not create a capture session.")
+                  val name=when(next) {
+                      State.CENTER->"centre.jpg"
+                      State.LEFT_SHOT->"left_${tracker.checkpoint+1}.jpg"
+                      State.RIGHT_SHOT->"right_${tracker.checkpoint+1}.jpg"
+                      else->return
+                  }
+                  val file=File(dir,name); val token=generation; val serial=++shotSerial
+                  trace("capture requested name=$name pose=$pose sensorAgeMs=${SystemClock.elapsedRealtime()-poseTime}")
+                  change(next)
+                  fun done(error:String?) {
+                      if(token!=generation || isDestroyed || state!=next || serial!=shotSerial){file.delete();return}
+                      if(error!=null) {
+                          trace("capture error $name: $error")
+                          if(nativeCamera!=null)preferFallback=true
+                          fail("Capture failed. Retake.");return
+                      }
+                      trace("capture saved name=$name bytes=${file.length()} callbackPose=$pose")
+                      when(next) {
+                          State.CENTER -> {
+                              val exposure=runCatching { androidx.exifinterface.media.ExifInterface(file.path).getAttributeDouble(androidx.exifinterface.media.ExifInterface.TAG_EXPOSURE_TIME,0.0) }.getOrNull()
+                              tracker.setExposure(exposure)
+                              trace("centre exposureSeconds=$exposure sweepSpeedLimit=${tracker.speedLimit}")
+                              root.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                              tracker.aim(SweepTracker.Direction.LEFT);change(State.LEFT);timeout(State.LEFT,token)
+                          }
+                          State.LEFT_SHOT -> {
+                              if(tracker.advance()) {
+                                  root.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                                  tracker.aim(SweepTracker.Direction.RIGHT);change(State.RIGHT);timeout(State.RIGHT,token)
+                              } else {change(State.LEFT);timeout(State.LEFT,token)}
+                          }
+                          State.RIGHT_SHOT -> {
+                              if(tracker.advance()) {
+                                  root.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);process(dir,token)
+                              } else {change(State.RIGHT);timeout(State.RIGHT,token)}
+                          }
+                          else -> Unit
+                      }
+                  }
+                  val native=nativeCamera
+                  if(native!=null) native.capture(file,next==State.CENTER) { error -> done(error) }
+                  else {
+                      val camera=capture ?: return fail("Camera is not available.")
+                      val metadata=ImageCapture.Metadata().apply { setReversedHorizontal(false) }
+                      val output=ImageCapture.OutputFileOptions.Builder(file).setMetadata(metadata).build()
+                      camera.takePicture(output,ContextCompat.getMainExecutor(this),object:ImageCapture.OnImageSavedCallback {
+                          override fun onImageSaved(output:ImageCapture.OutputFileResults) { done(null) }
+                          override fun onError(exception:ImageCaptureException) { done(exception.message ?: "Camera error") }
+                      })
+                  }
+                  handler.postDelayed({
+                      if(token==generation && state==next && serial==shotSerial && !isDestroyed) {
+                          if(nativeCamera!=null)preferFallback=true
+                          fail("Capture timed out. Retake.")
+                      }
+                  },12000)
+              }
+          '''+q[end:]
+          a.write_text(q)
+          edit(a,'version=0.4.1-alpha','version=0.5.0-alpha')
+          edit(a,'detail.text="${tracker.checkpoint} frames captured · Keep sweeping steadily"','detail.text=""')
+          edit(a,'frame.addView(preview,FrameLayout.LayoutParams(-1,-1))','''frame.addView(preview,FrameLayout.LayoutParams(-1,-1))
+                  nativePreview=android.view.TextureView(this).apply { visibility=View.INVISIBLE;contentDescription="Live selfie camera" }
+                  frame.addView(nativePreview,FrameLayout.LayoutParams(-1,-1,Gravity.CENTER))''')
+          edit(a,'title=text(getString(R.string.app_name),23f,bold=true); add(title,64)','''val top=FrameLayout(this)
+                  title=text(getString(R.string.app_name),20f,bold=true)
+                  top.addView(title,FrameLayout.LayoutParams(-1,-1))
+                  settings=text("⚙",26f,purple,true).apply {
+                      contentDescription="Settings";isClickable=true;isFocusable=true
+                      setOnClickListener { openSettings() }
+                  }
+                  top.addView(settings,FrameLayout.LayoutParams(dp(56),-1,Gravity.END))
+                  add(top,48)''')
+          edit(a,'instruction=text("Starting camera…",19f,bold=true); add(instruction,56,16)','instruction=text("Starting camera…",18f,bold=true); add(instruction,40,16)')
+          edit(a,'detail=text("",13f,muted); add(detail,44,20)','detail=text("",13f,muted); add(detail,36,20)')
+          edit(a,'add(diagnosticToggle,42,20)','diagnosticToggle.isChecked=prefs.getBoolean("diagnostics",false); add(diagnosticToggle,0,20)')
+          edit(a,'add(exportButton,44,20)','''add(exportButton,0,20)
+                  shareButton=text("Share",16f,purple,true).apply {
+                      isClickable=true;isFocusable=true
+                      setOnClickListener { savedUri?.let { uri ->
+                          val intent=android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                              type="image/jpeg";putExtra(android.content.Intent.EXTRA_STREAM,uri)
+                              addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                          }
+                          startActivity(android.content.Intent.createChooser(intent,"Share selfie"))
+                      } }
+                  }
+                  add(shareButton,44,20)''')
+          edit(a,'    private fun change(next:State) {','''    private fun openSettings() {
+                  val options=arrayOf("Retain diagnostic captures","Compatibility camera (CameraX)")
+                  val checked=booleanArrayOf(diagnosticToggle.isChecked,prefs.getBoolean("compatibility",false))
+                  android.app.AlertDialog.Builder(this).setTitle("Settings")
+                      .setMultiChoiceItems(options,checked) { _,which,value -> checked[which]=value }
+                      .setPositiveButton("Save") { _,_ ->
+                          diagnosticToggle.isChecked=checked[0]
+                          val changed=checked[1]!=prefs.getBoolean("compatibility",false)
+                          prefs.edit().putBoolean("diagnostics",checked[0]).putBoolean("compatibility",checked[1]).apply()
+                          if(changed && state==State.READY){preferFallback=checked[1];stopCamera();startCamera()}
+                      }
+                      .setNegativeButton("Cancel",null)
+                      .setNeutralButton("Export diagnostics") { _,_ ->
+                          if(lastDiagnostic!=null&&!exporting)exportDocument.launch("SelfieSweep-diagnostics.zip")
+                          else Toast.makeText(this,"No diagnostic captures saved",Toast.LENGTH_SHORT).show()
+                      }.show()
+              }
+              private fun change(next:State) {''')
+          edit(a,'diagnosticToggle.visibility=if(next==State.READY) View.VISIBLE else View.GONE','diagnosticToggle.visibility=View.GONE')
+          edit(a,'exportButton.visibility=if(lastDiagnostic!=null && next in listOf(State.READY,State.REVIEW,State.ERROR)) View.VISIBLE else View.GONE','''exportButton.visibility=View.GONE
+                  settings.visibility=if(next in listOf(State.READY,State.REVIEW,State.ERROR)) View.VISIBLE else View.GONE
+                  shareButton.visibility=if(next==State.REVIEW&&savedUri!=null) View.VISIBLE else View.GONE''')
+          edit(a,'preview.visibility=if(live) View.VISIBLE else View.INVISIBLE','''preview.visibility=if(live && nativeCamera==null) View.VISIBLE else View.INVISIBLE
+                  nativePreview.visibility=if(live && nativeCamera!=null) View.VISIBLE else View.INVISIBLE''')
+          edit(a,'State.READY->"Centre your selfie"','State.READY->"Wide selfie"')
+          edit(a,'State.READY->"Keep the phone upright. Press the shutter to begin."','State.READY->""')
+          edit(a,'State.LEFT,State.LEFT_SHOT,State.RIGHT,State.RIGHT_SHOT->"Rotate smoothly without stopping. Keep your arms steady."','State.LEFT,State.LEFT_SHOT,State.RIGHT,State.RIGHT_SHOT->""')
+          edit(a,'State.PROCESSING->"Selecting sharp frames and blending edges"','State.PROCESSING->""')
+          edit(a,'detail.text=when(next)','detail.text=when(next)')
+          edit(a,'dots.visibility=if(live || next==State.PROCESSING) View.VISIBLE else View.GONE','''dots.visibility=if(sweeping || next==State.PROCESSING) View.VISIBLE else View.GONE
+                  detail.visibility=if(detail.text.isNotEmpty()) View.VISIBLE else View.GONE''')
+          edit(a,'if(outcome.isSuccess) { saved=true;','if(outcome.isSuccess) { savedUri=outcome.getOrNull(); saved=true;')
+          edit(a,'photo.setImageDrawable(null); result?.recycle(); result=null; saved=false','photo.setImageDrawable(null); result?.recycle(); result=null; saved=false; savedUri=null; centreOnly=false')
+          # Provide a clearly labelled, unextended centre image if alignment fails.
+          edit(a,'val outcome=runCatching { Stitcher.stitchCandidates(dir,logger) }','''val wide=runCatching { Stitcher.stitchCandidates(dir,logger) }
+                      val wasCentreOnly=wide.isFailure
+                      if(wasCentreOnly)logger("wide alignment rejected: ${wide.exceptionOrNull()?.message}")
+                      val outcome=wide.recoverCatching {
+                          val original=PhotoFiles.decode(File(dir,"centre.jpg"))
+                          try {
+                              val mirror=Matrix().apply { setScale(-1f,1f) }
+                              Bitmap.createBitmap(original,0,0,original.width,original.height,mirror,true)
+                          } finally { original.recycle() }
+                      }''')
+          edit(a,'retain(dir)\\n'.replace('\\n','\n')+'                outcome.fold','retain(dir)\n                centreOnly=wasCentreOnly\n                outcome.fold')
+          edit(a,'State.REVIEW->if(saved) "Saved to your gallery" else "Ready to save"','State.REVIEW->if(saved) "Saved to your gallery" else if(centreOnly) "Centre photo only — retake for wide" else "Ready to save"')
+          # Keep the centre geometry intact and crop equally on either side.
+          s=src/'Stitcher.kt'
+          edit(s,'if (w-l < w*.055 || r-(2*w-1)<w*.055) continue','''val extension=CameraGeometry.balancedExtension(w-l,r-(2*w-1))
+                      if(extension<w*.055) continue
+                      l=w-extension; r=2*w-1+extension''')
+          edit(s,'val mixed=m.keep(Mat())\\n'.replace('\\n','\n')+'        for(col in 0 until feather) {','''val mixed=m.keep(Mat())
+                  val difference=m.keep(Mat()); val disagreement=m.keep(Mat()); val matchMask=m.keep(Mat())
+                  Core.absdiff(sideStrip,destStrip,difference)
+                  Imgproc.cvtColor(difference,disagreement,Imgproc.COLOR_RGB2GRAY)
+                  Imgproc.threshold(disagreement,matchMask,24.0,255.0,Imgproc.THRESH_BINARY_INV)
+                  Core.bitwise_and(matchMask,validStrip,matchMask)
+                  for(col in 0 until feather) {''')
+          edit(s,'val maskCol=m.keep(validStrip.col(col))','val maskCol=m.keep(matchMask.col(col))')
+          edit(s,'(abs(it.first.alignment.shift)+abs(it.second.alignment.shift))*min(1.0,sqrt(min(it.first.sharpness,it.second.sharpness)/60.0))','(2*min(abs(it.first.alignment.shift),abs(it.second.alignment.shift))+.25*max(abs(it.first.alignment.shift),abs(it.second.alignment.shift)))*min(1.0,sqrt(min(it.first.sharpness,it.second.sharpness)/60.0))')
+          gradle=root/'app/build.gradle.kts'
+          edit(gradle,'versionCode = 5','versionCode = 6')
+          edit(gradle,'versionName = "0.4.1-alpha"','versionName = "0.5.0-alpha"')
+          (root/'app/src/test/java/com/selfiesweep/camera/CameraGeometryTest.java').write_text('''package com.selfiesweep.camera;
+          import org.junit.Test;
+          import static org.junit.Assert.*;
+          public class CameraGeometryTest {
+              @Test public void physicalSensorCoverage(){
+                  assertEquals(62.7,CameraGeometry.field(2736,2245.9014,1),.2);
+                  assertTrue(CameraGeometry.field(2736,2245.9014,1)>CameraGeometry.field(2448,2245.9014,1));
+              }
+              @Test public void zoomReferenceAndUnknownCalibration(){
+                  assertEquals(CameraGeometry.field(2736,2245.9014,1),CameraGeometry.field(2448,2245.9014,.8958333),.2);
+                  assertEquals(0,CameraGeometry.field(100,0,1),0);
+              }
+              @Test public void symmetricCrop(){
+                  assertEquals(300,CameraGeometry.balancedExtension(500,300));
+                  assertEquals(0,CameraGeometry.balancedExtension(-1,300));
+              }
+          }
+          ''')
+          print('V0.5 native camera, compatibility fallback, simplified controls and balanced crop prepared')
+          PYTHON
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
