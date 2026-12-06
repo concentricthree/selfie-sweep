@@ -2515,6 +2515,313 @@ jobs:
           edit(gradle,'versionName = "0.6.1-alpha"','versionName = "0.6.2-alpha"')
           print('V0.6.2 native single-output YUV stream, same-stream preview and explicit fallback diagnostics prepared')
           PYTHON
+      - name: Apply V0.6.3 explicit capture policy and validated local seams
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          root=Path('selfie-sweep-build')
+          src=root/'app/src/main/java/com/selfiesweep/camera'
+          def edit(p,old,new):
+              s=p.read_text()
+              if s.count(old)!=1: raise SystemExit(f'V0.6.3 unexpected source {p.name}: {old[:120]} count={s.count(old)}')
+              p.write_text(s.replace(old,new,1))
+          (src/'CapturePolicy.kt').write_text('''package com.selfiesweep.camera
+          object CapturePolicy {
+              enum class Route { NATIVE_YUV, CAMERAX_YUV, MANUAL_JPEG, ERROR }
+              fun first(manual:Boolean)=if(manual)Route.MANUAL_JPEG else Route.NATIVE_YUV
+              fun afterNativeFailure()=Route.CAMERAX_YUV
+              fun afterAnalysisFailure(physical:Boolean)=if(physical)Route.CAMERAX_YUV else Route.ERROR
+              fun canCapture(manual:Boolean,streamMode:Boolean,streamReady:Boolean)=
+                  if(manual)!streamMode else streamMode&&streamReady
+          }
+          ''')
+          a=src/'MainActivity.kt'
+          # A new preference makes the intended default unambiguous. No previous runtime failure flag may select JPEG.
+          a.write_text(a.read_text().replace('"compatibility_v062"','"manual_jpeg_v063"'))
+          edit(a,'preferFallback=preferFallback || prefs.getBoolean("manual_jpeg_v063",false)','preferFallback=prefs.getBoolean("manual_jpeg_v063",false)')
+          edit(a,'private var cameraEpoch = 0L','@Volatile private var cameraEpoch = 0L')
+          edit(a,'private var directSkipped=false','''private var directSkipped=false
+              private val startupFile by lazy { File(cacheDir,"camera-startup.txt") }
+              private fun startupDecision(message:String) {
+                  val line="${SystemClock.elapsedRealtime()}ms V0.6.3 epoch=$cameraEpoch $message"
+                  android.util.Log.i("SelfieSweep",line)
+                  runCatching {
+                      if(startupFile.length()>64000)startupFile.writeText("")
+                      startupFile.appendText(line+"\\n")
+                  }
+              }
+              private fun manualJpeg()=prefs.getBoolean("manual_jpeg_v063",false)''')
+          edit(a,a.read_text()[a.read_text().index('if(directSkipped||streamDisabled||preferFallback||prefs.getBoolean("manual_jpeg_v063",false)){'):a.read_text().index('startingCamera=true;streamReady=false',a.read_text().index('if(directSkipped||streamDisabled||preferFallback||prefs.getBoolean("manual_jpeg_v063",false)){'))].rstrip(),'''val route=CapturePolicy.first(manualJpeg())
+                  startupDecision("start requested route=$route sdk=${android.os.Build.VERSION.SDK_INT} model=${android.os.Build.MODEL}")
+                  if(route==CapturePolicy.Route.MANUAL_JPEG){
+                      preferFallback=true;startLegacyCamera();return
+                  }
+                  preferFallback=false;directSkipped=false;streamDisabled=false;physicalSkipped=false''')
+          edit(a,'cameraSummary=description;streamMode=true;streamReady=true;cameraStarted=true;startingCamera=false','cameraSummary=description;streamMode=true;streamReady=true;cameraStarted=true;startingCamera=false;startupDecision("ready $description")')
+          edit(a,'cameraAttempts.append("direct Camera2: ").append(reason).append("; ")','cameraAttempts.append("direct Camera2: ").append(reason).append("; ");startupDecision("native YUV failed: $reason; next=${CapturePolicy.afterNativeFailure()}")')
+          edit(a,'onReady={description->','onDecision={message->startupDecision(message)},\n                      onReady={description->')
+          edit(a,a.read_text()[a.read_text().index('if(streamDisabled||preferFallback||prefs.getBoolean("manual_jpeg_v063",false)){'):a.read_text().index('startingCamera=true;streamReady=false',a.read_text().index('if(streamDisabled||preferFallback||prefs.getBoolean("manual_jpeg_v063",false)){'))].rstrip(),'''if(manualJpeg()){
+                      preferFallback=true;startupDecision("manual JPEG requested");startLegacyCamera();return
+                  }
+                  preferFallback=false;streamDisabled=false
+                  startupDecision("attempt CameraX YUV physicalSkipped=$physicalSkipped")''')
+          edit(a,'val choice=physicalAttempt','val choice=physicalAttempt\n                  startupDecision("CameraX YUV target physical=${choice?.physical ?: "logical"} size=${choice?.size}")')
+          edit(a,'val current=burst','val current=if(epoch==cameraEpoch)burst else null')
+          edit(a,'streamFrameSize="${image.width}x${image.height} crop=${image.cropRect}"','if(epoch==cameraEpoch)streamFrameSize="${image.width}x${image.height} crop=${image.cropRect}"')
+          edit(a,'streamFrameSeen=true','if(epoch==cameraEpoch)streamFrameSeen=true')
+          edit(a,'cameraSummary="continuous CameraX YUV physical=${choice?.physical ?: "logical"} zoom=$zoom frame=$streamFrameSize attempts=$cameraAttempts"','''cameraSummary="continuous CameraX YUV physical=${choice?.physical ?: "logical"} zoom=$zoom frame=$streamFrameSize attempts=$cameraAttempts"
+                                  startupDecision("ready $cameraSummary")''')
+          edit(a,a.read_text()[a.read_text().index('if(retryPhysical){physicalSkipped=true;startCamera()}'):a.read_text().index('else {streamDisabled=true;startLegacyCamera()}')+len('else {streamDisabled=true;startLegacyCamera()}')],'''startupDecision("CameraX YUV failed: $reason; next=${CapturePolicy.afterAnalysisFailure(retryPhysical)}")
+                  if(CapturePolicy.afterAnalysisFailure(retryPhysical)==CapturePolicy.Route.CAMERAX_YUV){
+                      physicalSkipped=true;startCameraXStream()
+                  }else{
+                      fail("Burst unavailable. Retry or select individual photos in Settings.")
+                  }''')
+          edit(a,'private fun startLegacyCamera() {','''private fun startLegacyCamera() {
+                  if(!manualJpeg()){
+                      startupDecision("blocked unexpected JPEG startup")
+                      fail("Burst not ready. Retry or select individual photos in Settings.");return
+                  }
+                  preferFallback=true
+                  startupDecision("starting user-selected individual JPEG mode")''')
+          edit(a,'cameraSummary="requested=0.7 selected=$requested actual=$actual min=${zoom?.minZoomRatio} max=${zoom?.maxZoomRatio} zoomResult=${status.exceptionOrNull()?.message ?: "ok"}"','''cameraSummary="manual JPEG selected=$requested actual=$actual min=${zoom?.minZoomRatio} max=${zoom?.maxZoomRatio} zoomResult=${status.exceptionOrNull()?.message ?: "ok"}"
+                          startupDecision("ready $cameraSummary")''')
+          edit(a,'if(state!=State.READY || exporting) return','''if(state!=State.READY || exporting) return
+                  if(!CapturePolicy.canCapture(manualJpeg(),streamMode,streamReady)){
+                      startupDecision("blocked shutter: manual=${manualJpeg()} streamMode=$streamMode streamReady=$streamReady")
+                      fail("Selected capture mode is not ready. Retry.");return
+                  }''')
+          edit(a,'private fun take(next: State) {','''private fun take(next: State) {
+                  if(!manualJpeg()){
+                      startupDecision("blocked individual JPEG in burst mode");fail("Burst interrupted. Retry.");return
+                  }''')
+          edit(a,'if(directBurst!=null)directSkipped=true else if(physicalAttempt!=null)physicalSkipped=true else streamDisabled=true','startupDecision("burst centre timeout: $cameraSummary")')
+          edit(a,'if(changed && state==State.READY){preferFallback=checked[1];streamDisabled=false;physicalSkipped=false;directSkipped=false;stopCamera();startCamera()}','''if(changed && state in listOf(State.READY,State.ERROR)){
+                              startupDecision("user changed capture mode manualJPEG=${checked[1]}")
+                              preferFallback=checked[1];streamDisabled=false;physicalSkipped=false;directSkipped=false
+                              stopCamera();change(State.LOADING);startCamera()
+                          }''')
+          edit(a,'.setTitle("Settings")','.setTitle("Settings — "+if(streamMode&&streamReady)"Burst active" else if(manualJpeg())"Individual photos" else "Burst not ready")')
+          edit(a,'val dir=lastDiagnostic ?: return@registerForActivityResult','''val dir=lastDiagnostic
+                  val startup=runCatching { startupFile.readText() }.getOrDefault("")''')
+          edit(a,'dir.listFiles()?.filter { it.isFile }','dir?.listFiles()?.filter { it.isFile }')
+          edit(a,'file.inputStream().use { it.copyTo(zip) }; zip.closeEntry()','''file.inputStream().use { it.copyTo(zip) }; zip.closeEntry()
+                              }
+                              if(startup.isNotBlank()){
+                                  zip.putNextEntry(java.util.zip.ZipEntry("camera-startup.txt"))
+                                  zip.write(startup.toByteArray(Charsets.UTF_8));zip.closeEntry()''')
+          edit(a,'if(lastDiagnostic!=null&&!exporting)exportDocument.launch("SelfieSweep-diagnostics.zip")','if((lastDiagnostic!=null||startupFile.isFile)&&!exporting)exportDocument.launch("SelfieSweep-diagnostics.zip")')
+          edit(a,'version=0.6.2-alpha','version=0.6.3-alpha')
+          n=src/'NativeBurst.kt'
+          edit(n,'private val onReady:(String)->Unit,','private val onDecision:(String)->Unit,\n              private val onReady:(String)->Unit,')
+          edit(n,'actual="";firstFrame=0;count=0;lastPreview=0;running=false','actual="";firstFrame=0;count=0;lastPreview=0;running=false\n                  onDecision("attempt native YUV $attempt")')
+          edit(n,'failures.add("$attempt: $reason")','failures.add("$attempt: $reason");onDecision("native YUV attempt failed $attempt: $reason")')
+          # Centre-only fallback stays labelled, not a purported successful stitch.
+          edit(a,'title.text=if(review) "Your wide selfie" else getString(R.string.app_name)','title.text=if(review) (if(centreOnly)"Centre photo only" else "Your wide selfie") else getString(R.string.app_name)')
+          # Pure seam solver: invalid pixels are impassable; length is never an absolute rejection criterion.
+          seam=src/'AdaptiveSeam.kt'
+          edit(seam,'var prev=FloatArray(width){cost[it]}','var prev=FloatArray(width){if(cost[it].isFinite()&&cost[it]<10000f)cost[it] else Float.POSITIVE_INFINITY}')
+          edit(seam,'next[x]=cost[y*width+x]+best;back[y*width+x]=at','val c=cost[y*width+x]\n                          next[x]=if(c.isFinite()&&c<10000f)c+best else Float.POSITIVE_INFINITY;back[y*width+x]=at')
+          edit(seam,'if(!prev[x].isFinite()||prev[x]>=10000f)return null','if(!prev[x].isFinite())return null')
+          edit(seam,'return Path(path,total/height)','return Path(path,total/height)')
+          (src/'StitchQuality.kt').write_text('''package com.selfiesweep.camera
+          object StitchQuality {
+              const val MAX_MEAN=12.0
+              const val MAX_P90=25.0
+              fun accepts(samples:FloatArray):Boolean {
+                  if(samples.isEmpty()||samples.any{!it.isFinite()||it<0})return false
+                  val sorted=samples.sortedArray()
+                  val p90=sorted[kotlin.math.ceil((sorted.size-1)*.9).toInt()]
+                  return samples.average()<=MAX_MEAN&&p90<=MAX_P90
+              }
+          }
+          ''')
+          s=src/'Stitcher.kt'
+          edit(s,'private fun seamPath(centre:Mat,side:Mat,valid:Mat,left:Boolean,scope:Mats):AdaptiveSeam.Path?','private fun seamPath(centre:Mat,side:Mat,valid:Mat,left:Boolean,scope:Mats,strict:Boolean=false,top:Int=0,fullHeight:Int=centre.rows()):AdaptiveSeam.Path?')
+          edit(s,'val costs=scope.keep(Mat(sh,sw,CvType.CV_32F));costs.put(0,0,raw)','''val mismatch=raw.copyOf()
+                  // Match image gradients as well as colours so seams avoid broken structural edges.
+                  for(y in 1 until sh-1)for(x in 1 until sw-1){
+                      val i=y*sw+x
+                      fun luma(data:ByteArray,j:Int):Float=(data[3*j].toInt() and 255)*.299f+(data[3*j+1].toInt() and 255)*.587f+(data[3*j+2].toInt() and 255)*.114f
+                      val dx=abs((luma(ca,i+1)-luma(ca,i-1))-(luma(ba,i+1)-luma(ba,i-1)))
+                      val dy=abs((luma(ca,i+sw)-luma(ca,i-sw))-(luma(ba,i+sw)-luma(ba,i-sw)))
+                      raw[i]+=.35f*(dx+dy)
+                  }
+                  val costs=scope.keep(Mat(sh,sw,CvType.CV_32F));costs.put(0,0,raw)''')
+          edit(s,s.read_text()[s.read_text().index('for(y in 0 until sh)for(x in 0 until sw){',s.read_text().index('Imgproc.GaussianBlur(costs,costs')):s.read_text().index('return AdaptiveSeam.solve(raw,sw,sh)')+len('return AdaptiveSeam.solve(raw,sw,sh)')],'''for(y in 0 until sh){
+                      var connected=true
+                      val fraction=(top+(y+.5)*centre.rows()/sh)/fullHeight
+                      val limit=when {
+                          fraction<=.45 -> sw-1
+                          fraction>=.55 -> (sw*.25).toInt()
+                          else -> ((sw-1)*(1-(fraction-.45)/.10)+(sw*.25)*((fraction-.45)/.10)).toInt()
+                      }
+                      for(x in 0 until sw){
+                          val i=y*sw+x
+                          connected=connected&&mask[i].toInt()!=0
+                          raw[i]=if(!connected||x>limit)Float.POSITIVE_INFINITY else raw[i]+x*.02f
+                      }
+                  }
+                  val path=AdaptiveSeam.solve(raw,sw,sh) ?: return null
+                  if(strict&&!StitchQuality.accepts(FloatArray(sh){y->mismatch[y*sw+path.columns[y]]}))return null
+                  return path''')
+          edit(s,'val rect=Rect(x,0,band,sh)','val top=(sh*.175).toInt(); val rect=Rect(x,top,band,sh-2*top)')
+          edit(s,'if(Core.countNonZero(v)<band*sh*.45)return 100.0','if(Core.countNonZero(v)<band*rect.height*.35)return Double.POSITIVE_INFINITY')
+          edit(s,'return seamPath(ref,candidate,v,a.shift<0,m)?.meanCost ?: 100.0','return seamPath(ref,candidate,v,a.shift<0,m,top=top,fullHeight=sh)?.meanCost ?: Double.POSITIVE_INFINITY')
+          edit(s,'log("${file.name} seamCost=$seam")','log("${file.name} seamCost=$seam");require(seam.isFinite()){"No connected overlap path"}')
+          edit(s,'/ (1.0+it.seamCost/9.0) }.take(4)','/ (1.0+it.seamCost/5.0) }.take(6)')
+          edit(s,'/(1.0+(it.first.seamCost+it.second.seamCost)/18.0)','/(1.0+(it.first.seamCost+it.second.seamCost)/8.0)')
+          edit(s,'for((a,b) in pairs.take(5)) {','for((a,b) in pairs.take(10)) {')
+          # Find the actual final crop before selecting seams. The original implementation
+          # wrongly demanded valid seams in discarded top/bottom rows.
+          edit(s,'private fun addSide(side: Mat, a: Alignment, centre: Mat, canvas: Mat, coverage: Mat)','private fun addSide(side: Mat, a: Alignment, centre: Mat, canvas: Mat, coverage: Mat, selectedCrop:Crop?=null, log:(String)->Unit={})')
+          edit(s,'// Compare narrow bands near the seam rather than the foreground in the middle.','''if(selectedCrop!=null){
+                      runCatching{refineOverlap(centre,warped,valid,a.shift<0,selectedCrop)}.onFailure{log("Local alignment unavailable: ${it.message}")}
+                  }
+                  // Compare narrow bands near the seam rather than the foreground in the middle.''')
+          edit(s,'val strip=Rect(if(left)w else 2*w-band,0,band,h)','val top=selectedCrop?.y ?: 0;val seamHeight=selectedCrop?.h ?: h\n                  val strip=Rect(if(left)w else 2*w-band,top,band,seamHeight)')
+          edit(s,'val path=seamPath(destStrip,sideStrip,validStrip,left,m)','val path=seamPath(destStrip,sideStrip,validStrip,left,m,true,top,h) ?: error("No seam passes final quality limits")\n                  log("validated seam cost=${path.meanCost}")')
+          q=s.read_text();i=q.index('for(y in 0 until h){',q.index('val srcRow=ByteArray(band*3)'));s.write_text(q[:i]+q[i:].replace('for(y in 0 until h){','for(y in 0 until seamHeight){',1))
+          edit(s,'val boundary=if(path==null)0.0 else {','val boundary=run {')
+          edit(s,'val fy=y.toDouble()*(path.columns.size-1)/max(1,h-1)','val fy=y.toDouble()*(path.columns.size-1)/max(1,seamHeight-1)')
+          edit(s,s.read_text()[s.read_text().index('val first=read(a.file,m); addSide(first,a.alignment,centre,canvas,coverage); m.drop(first)'):s.read_text().index('val c=crop(coverage,w,h); log("crop=$c")')+len('val c=crop(coverage,w,h); log("crop=$c")')],'''projectCoverage(a.alignment,coverage,w,h)
+                  projectCoverage(b.alignment,coverage,w,h)
+                  val c=crop(coverage,w,h);log("proposed crop=$c")
+                  coverage.setTo(Scalar.all(0.0))
+                  m.keep(coverage.submat(Rect(w,0,w,h))).setTo(Scalar.all(255.0))
+                  val first=read(a.file,m);addSide(first,a.alignment,centre,canvas,coverage,c,log);m.drop(first)
+                  val second=read(b.file,m);addSide(second,b.alignment,centre,canvas,coverage,c,log);m.drop(second)
+                  val check=m.keep(coverage.submat(Rect(c.x,c.y,c.w,c.h)))
+                  require(Core.countNonZero(check).toLong()==c.w.toLong()*c.h){"Local alignment introduced missing pixels"}
+                  log("validated crop=$c")''')
+          edit(s,'    private fun seamPath(','    private fun seamPath(')
+          q=s.read_text()
+          pos=q.index('    private fun seamPath(')
+          q=q[:pos]+'''    private fun projectCoverage(a:Alignment,coverage:Mat,w:Int,h:Int)=Mats().use { m ->
+                  val translate=m.keep(Mat.eye(3,3,CvType.CV_64F));translate.put(0,2,w.toDouble())
+                  val transform=m.keep(Mat());val empty=m.keep(Mat())
+                  Core.gemm(translate,a.h,1.0,empty,0.0,transform)
+                  val source=m.keep(Mat(h,w,CvType.CV_8UC1,Scalar.all(255.0)))
+                  val valid=m.keep(Mat());Imgproc.warpPerspective(source,valid,transform,coverage.size(),Imgproc.INTER_NEAREST,Core.BORDER_CONSTANT,Scalar.all(0.0))
+                  val kernel=m.keep(Imgproc.getStructuringElement(Imgproc.MORPH_RECT,Size(3.0,3.0)))
+                  Imgproc.erode(valid,valid,kernel)
+                  val region=Rect(if(a.shift<0)0 else 2*w,0,w,h)
+                  m.keep(valid.submat(region)).copyTo(m.keep(coverage.submat(region)))
+              }
+              // Bounded local flow, consistent with the desktop prototype: estimate on a
+              // downscaled overlap, trust only forward/backward-consistent matches, taper
+              // displacement to zero, and remap the SIDE only. Original centre is untouched.
+              private fun refineOverlap(centre:Mat,warped:Mat,valid:Mat,left:Boolean,crop:Crop)=Mats().use { m ->
+                  val w=centre.cols();val h=centre.rows()
+                  val sh=min(600,h);val sw=max(32,round(w*sh.toDouble()/h).toInt())
+                  val c=m.keep(Mat());val b=m.keep(Mat());val v=m.keep(Mat())
+                  Imgproc.resize(centre,c,Size(sw.toDouble(),sh.toDouble()),0.0,0.0,Imgproc.INTER_AREA)
+                  Imgproc.resize(m.keep(warped.submat(Rect(w,0,w,h))),b,c.size(),0.0,0.0,Imgproc.INTER_AREA)
+                  Imgproc.resize(m.keep(valid.submat(Rect(w,0,w,h))),v,c.size(),0.0,0.0,Imgproc.INTER_NEAREST)
+                  Imgproc.cvtColor(c,c,Imgproc.COLOR_RGB2GRAY);Imgproc.cvtColor(b,b,Imgproc.COLOR_RGB2GRAY)
+                  val invalid=m.keep(Mat());Core.bitwise_not(v,invalid);c.copyTo(b,invalid)
+                  val forward=m.keep(Mat());val reverse=m.keep(Mat())
+                  val dis=org.opencv.video.DISOpticalFlow.create(org.opencv.video.DISOpticalFlow.PRESET_FAST)
+                  try{dis.calc(c,b,forward);dis.calc(b,c,reverse)}finally{dis.collectGarbage();dis.clear()}
+                  val f=FloatArray(sw*sh*2);val r=FloatArray(f.size);val mask=ByteArray(sw*sh)
+                  forward.get(0,0,f);reverse.get(0,0,r);v.get(0,0,mask)
+                  val weight=FloatArray(sw*sh);val weighted=FloatArray(f.size)
+                  for(y in 0 until sh)for(x in 0 until sw){
+                      val i=y*sw+x;val dx=f[2*i];val dy=f[2*i+1]
+                      if(!dx.isFinite()||!dy.isFinite()||mask[i].toInt()==0||hypot(dx.toDouble(),dy.toDouble())>=20)continue
+                      if(y>=sh/2&&x>=sw*.20&&x<=sw*.80)continue
+                      val nx=(x+dx).roundToInt();val ny=(y+dy).roundToInt()
+                      if(nx !in 0 until sw||ny !in 0 until sh)continue
+                      val j=ny*sw+nx
+                      if(mask[j].toInt()==0||hypot((dx+r[2*j]).toDouble(),(dy+r[2*j+1]).toDouble())>=2.5)continue
+                      weight[i]=1f;weighted[2*i]=dx;weighted[2*i+1]=dy
+                  }
+                  val wm=m.keep(Mat(sh,sw,CvType.CV_32F));wm.put(0,0,weight)
+                  val fm=m.keep(Mat(sh,sw,CvType.CV_32FC2));fm.put(0,0,weighted)
+                  Imgproc.GaussianBlur(wm,wm,Size(0.0,0.0),5.0);Imgproc.GaussianBlur(fm,fm,Size(0.0,0.0),5.0)
+                  wm.get(0,0,weight);fm.get(0,0,weighted)
+                  for(i in weight.indices)for(k in 0..1)
+                      weighted[2*i+k]=(weighted[2*i+k]/max(.10f,weight[i])).coerceIn(-12f,12f)*(weight[i]/.35f).coerceIn(0f,1f)
+                  val band=max(2,(w*.20).toInt());val ext=band
+                  val start=if(left)w-ext else 2*w-band
+                  val width=band+ext
+                  val map=m.keep(Mat(crop.h,width,CvType.CV_32FC2));val row=FloatArray(width*2)
+                  fun sample(x:Double,y:Double,k:Int):Double {
+                      val fx=x.coerceIn(0.0,sw-1.0);val fy=y.coerceIn(0.0,sh-1.0)
+                      val x0=fx.toInt();val y0=fy.toInt();val x1=min(sw-1,x0+1);val y1=min(sh-1,y0+1)
+                      fun at(a:Int,b:Int)=weighted[2*(b*sw+a)+k].toDouble()
+                      return (at(x0,y0)*(1-fx+x0)+at(x1,y0)*(fx-x0))*(1-fy+y0)+(at(x0,y1)*(1-fx+x0)+at(x1,y1)*(fx-x0))*(fy-y0)
+                  }
+                  for(yy in 0 until crop.h){
+                      val y=crop.y+yy
+                      for(xx in 0 until width){
+                          val x=start+xx
+                          val dist=if(left)x-w else 2*w-1-x
+                          val taper=(1.0-abs(dist).toDouble()/band).coerceIn(0.0,1.0)
+                          val sx=(x-w).toDouble()*sw/w
+                          val sy=y.toDouble()*sh/h
+                          row[2*xx]=(x+sample(sx,sy,0)*w/sw*taper).toFloat()
+                          row[2*xx+1]=(y+sample(sx,sy,1)*h/sh*taper).toFloat()
+                      }
+                      map.put(yy,0,row)
+                  }
+                  val corrected=m.keep(Mat());val correctedMask=m.keep(Mat());val empty=m.keep(Mat())
+                  Imgproc.remap(warped,corrected,map,empty,Imgproc.INTER_LINEAR,Core.BORDER_CONSTANT,Scalar.all(0.0))
+                  Imgproc.remap(valid,correctedMask,map,empty,Imgproc.INTER_NEAREST,Core.BORDER_CONSTANT,Scalar.all(0.0))
+                  val region=Rect(start,crop.y,width,crop.h)
+                  corrected.copyTo(m.keep(warped.submat(region)));correctedMask.copyTo(m.keep(valid.submat(region)))
+              }
+          '''+q[pos:]
+          s.write_text(q)
+          g=root/'app/build.gradle.kts'
+          edit(g,'versionCode = 10','versionCode = 11')
+          edit(g,'versionName = "0.6.2-alpha"','versionName = "0.6.3-alpha"')
+          tests=root/'app/src/test/java/com/selfiesweep/camera'
+          (tests/'CapturePolicyTest.kt').write_text('''package com.selfiesweep.camera
+          import org.junit.Assert.*
+          import org.junit.Test
+          class CapturePolicyTest {
+              @Test fun defaultCannotSelectIndividualPhotos() {
+                  assertEquals(CapturePolicy.Route.NATIVE_YUV,CapturePolicy.first(false))
+                  assertEquals(CapturePolicy.Route.CAMERAX_YUV,CapturePolicy.afterNativeFailure())
+                  assertEquals(CapturePolicy.Route.CAMERAX_YUV,CapturePolicy.afterAnalysisFailure(true))
+                  assertEquals(CapturePolicy.Route.ERROR,CapturePolicy.afterAnalysisFailure(false))
+                  assertFalse(CapturePolicy.canCapture(false,false,true))
+                  assertFalse(CapturePolicy.canCapture(false,true,false))
+                  assertTrue(CapturePolicy.canCapture(false,true,true))
+              }
+              @Test fun jpegRequiresManualSelection() {
+                  assertEquals(CapturePolicy.Route.MANUAL_JPEG,CapturePolicy.first(true))
+                  assertTrue(CapturePolicy.canCapture(true,false,false))
+                  assertFalse(CapturePolicy.canCapture(true,true,true))
+              }
+          }
+          ''')
+          (tests/'QualityGateTest.kt').write_text('''package com.selfiesweep.camera
+          import org.junit.Assert.*
+          import org.junit.Test
+          class QualityGateTest {
+              @Test fun validLongSeamIsNotRejectedForTotalCost() {
+                  val p=AdaptiveSeam.solve(FloatArray(600*5){20f},5,600)!!
+                  assertEquals(20.0,p.meanCost,0.00001)
+              }
+              @Test fun invalidSeamCannotCrossAnInvalidRow() {
+                  val x=FloatArray(600*5){4f}
+                  for(i in 2000 until 2005)x[i]=Float.POSITIVE_INFINITY
+                  assertNull(AdaptiveSeam.solve(x,5,600))
+              }
+              @Test fun qualityRejectsHighMismatchAndLocalDefects() {
+                  assertTrue(StitchQuality.accepts(FloatArray(600){6f}))
+                  assertFalse(StitchQuality.accepts(FloatArray(600){18f}))
+                  assertFalse(StitchQuality.accepts(FloatArray(600){if(it<90)40f else 4f}))
+                  assertFalse(StitchQuality.accepts(floatArrayOf(Float.POSITIVE_INFINITY)))
+              }
+          }
+          ''')
+          print('V0.6.3 explicit camera route, auditable startup, crop-aware valid seams, local flow and quality gates prepared')
+          PYTHON
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
