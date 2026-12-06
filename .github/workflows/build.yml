@@ -1524,6 +1524,376 @@ jobs:
           ''')
           print('V0.5.1 one-pass mirrored guidance and silent capture UI prepared')
           PYTHON
+      - name: Apply V0.6 continuous YUV burst and motion-only sweep completion
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          root=Path('selfie-sweep-build')
+          src=root/'app/src/main/java/com/selfiesweep/camera'
+          def edit(p,old,new):
+              s=p.read_text()
+              if s.count(old)!=1: raise SystemExit(f'V0.6 unexpected source {p.name}: {old[:120]} count={s.count(old)}')
+              p.write_text(s.replace(old,new,1))
+          (src/'BurstMotion.kt').write_text('''package com.selfiesweep.camera
+
+          import kotlin.math.abs
+
+          /** Motion decides only the stage, never whether the camera may acquire a frame. */
+          class BurstMotion(val origin:Pose) {
+              enum class Stage { LEFT, RIGHT, DONE }
+              var stage=Stage.LEFT
+                  private set
+              var progress=0f
+                  private set
+              private var extent=0.0
+              fun offset(p:Pose)=SweepTracker.delta(p.heading,origin.heading)
+              fun update(p:Pose):Stage {
+                  if(stage==Stage.DONE)return stage
+                  val yaw=offset(p)
+                  val distance=if(stage==Stage.LEFT)yaw else -yaw
+                  extent=maxOf(extent,distance)
+                  progress=(extent/30.0).toFloat().coerceIn(0f,1f)
+                  if(extent>=30.0) {
+                      if(stage==Stage.LEFT){stage=Stage.RIGHT;extent=0.0;progress=0f}
+                      else {stage=Stage.DONE;progress=1f}
+                  }
+                  return stage
+              }
+              companion object {
+                  // A frame is selected from a stream after it arrives, not requested at a checkpoint.
+                  fun bucket(offset:Double):Int {
+                      val d=abs(offset)
+                      if(!d.isFinite()||d<5.0||d>50.0)return 0
+                      return (if(offset>0)1 else -1)*minOf(5,1+((d-5.0)/9.0).toInt())
+                  }
+              }
+          }
+          ''')
+          (src/'BurstFrames.kt').write_text('''package com.selfiesweep.camera
+
+          import android.graphics.ImageFormat
+          import android.graphics.Rect
+          import android.graphics.YuvImage
+          import android.os.SystemClock
+          import androidx.camera.core.ImageProxy
+          import androidx.exifinterface.media.ExifInterface
+          import java.io.File
+          import java.util.ArrayDeque
+          import kotlin.math.*
+
+          /** Sensor history is read by the analyzer; never blocks the UI with image work. */
+          class PoseHistory {
+              private data class Sample(val time:Long,val pose:Pose)
+              private val samples=ArrayDeque<Sample>()
+              @Synchronized fun add(time:Long,p:Pose) {
+                  samples.addLast(Sample(time,p))
+                  while(samples.size>100)samples.removeFirst()
+              }
+              @Synchronized fun nearest(frameTime:Long):Pose? {
+                  val now=SystemClock.elapsedRealtimeNanos()
+                  val target=if(frameTime>0&&abs(now-frameTime)<1_000_000_000L)frameTime else now
+                  return samples.minByOrNull { abs(it.time-target) }?.takeIf { abs(it.time-target)<500_000_000L }?.pose
+              }
+              @Synchronized fun clear(){samples.clear()}
+          }
+
+          class BurstFrames(val origin:Pose) {
+              data class Frame(val data:ByteArray,val width:Int,val height:Int,val rotation:Int,val offset:Double,val score:Double)
+              private var open=true
+              private var centre:Frame?=null
+              private val sides=mutableMapOf<Int,Frame>()
+              private var seen=0
+              private val began=SystemClock.elapsedRealtime()
+              private var lastFrameTime=0L
+              private var previousYaw=0.0
+              private var previousTime=0L
+
+              /** Must be invoked from the camera analyzer thread. */
+              fun accept(image:ImageProxy,pose:Pose?) {
+                  if(pose==null||image.format!=ImageFormat.YUV_420_888)return
+                  val yaw=SweepTracker.delta(pose.heading,origin.heading)
+                  val now=SystemClock.elapsedRealtime()
+                  val timestamp=image.imageInfo.timestamp
+                  val key=BurstMotion.bucket(yaw)
+                  val score:Double
+                  synchronized(this) {
+                      if(!open)return
+                      seen++
+                      val dt=(now-previousTime)/1000.0
+                      val speed=if(previousTime==0L||dt<=0||dt>.6)0.0 else abs(SweepTracker.delta(yaw,previousYaw))/dt
+                      previousYaw=yaw;previousTime=now
+                      if(centre!=null&&key==0)return
+                      if(centre!=null&&now-lastFrameTime<45)return
+                      if(centre!=null&&abs(pose.elevation-origin.elevation)>30)return
+                      // Small sampled luma Laplacian, with a mild motion penalty, not a hard speed gate.
+                      val p=image.planes[0];val b=p.buffer;val base=b.position()
+                      val crop=image.cropRect;val stride=p.rowStride;val step=p.pixelStride
+                      var total=0.0;var count=0
+                      for(y in crop.top+3 until crop.bottom-3 step 12)for(x in crop.left+3 until crop.right-3 step 12) {
+                          val i=base+y*stride+x*step
+                          if(i-stride<base||i+stride>=b.limit())continue
+                          val v=4*(b.get(i).toInt() and 255)-(b.get(i-step).toInt() and 255)-(b.get(i+step).toInt() and 255)-(b.get(i-stride).toInt() and 255)-(b.get(i+stride).toInt() and 255)
+                          total+=v.toDouble()*v;count++
+                      }
+                      score=(total/maxOf(1,count))/(1.0+speed/100.0)
+                      if(centre!=null) {
+                          val old=sides[key]
+                          if(old!=null&&score<=old.score*1.12)return
+                      }
+                      lastFrameTime=now
+                  }
+                  val rect=image.cropRect
+                  // NV21 requires even dimensions and chroma-aligned origins.
+                  val left=(rect.left+1) and -2;val top=(rect.top+1) and -2
+                  val w=(rect.right-left) and -2;val h=(rect.bottom-top) and -2
+                  if(w<640||h<480)return
+                  val bytes=ByteArray(w*h*3/2)
+                  fun copyPlane(index:Int,x:Int,y:Int,width:Int,height:Int,dest:Int,skip:Int) {
+                      val plane=image.planes[index];val buf=plane.buffer.duplicate();val base=buf.position()
+                      var out=dest
+                      if(skip==1&&plane.pixelStride==1) {
+                          for(row in 0 until height){
+                              buf.position(base+(y+row)*plane.rowStride+x)
+                              buf.get(bytes,out,width);out+=width
+                          }
+                      }else {
+                          for(row in 0 until height){
+                              var pos=base+(y+row)*plane.rowStride+x*plane.pixelStride
+                              for(col in 0 until width){bytes[out]=buf.get(pos);out+=skip;pos+=plane.pixelStride}
+                          }
+                      }
+                  }
+                  copyPlane(0,left,top,w,h,0,1)
+                  copyPlane(2,left/2,top/2,w/2,h/2,w*h,2)
+                  copyPlane(1,left/2,top/2,w/2,h/2,w*h+1,2)
+                  val frame=Frame(bytes,w,h,image.imageInfo.rotationDegrees,yaw,score)
+                  synchronized(this){
+                      if(!open)return
+                      if(centre==null)centre=frame
+                      else if(key!=0)sides[key]=frame
+                  }
+              }
+
+              @Synchronized fun hasCentre()=centre!=null
+              @Synchronized fun close():Snapshot {
+                  open=false
+                  return Snapshot(centre,sides.toMap(),seen,SystemClock.elapsedRealtime()-began)
+              }
+              @Synchronized fun cancel(){open=false;centre=null;sides.clear()}
+
+              data class Snapshot(val centre:Frame?,val sides:Map<Int,Frame>,val seen:Int,val elapsed:Long) {
+                  fun write(dir:File,log:(String)->Unit) {
+                      val c=centre ?: error("No burst frames available.")
+                      fun writeFrame(frame:Frame,name:String) {
+                          val file=File(dir,name)
+                          file.outputStream().use { out ->
+                              check(YuvImage(frame.data,ImageFormat.NV21,frame.width,frame.height,null).compressToJpeg(Rect(0,0,frame.width,frame.height),94,out))
+                          }
+                          val orientation=when(frame.rotation) {
+                              90->ExifInterface.ORIENTATION_ROTATE_90
+                              180->ExifInterface.ORIENTATION_ROTATE_180
+                              270->ExifInterface.ORIENTATION_ROTATE_270
+                              else->ExifInterface.ORIENTATION_NORMAL
+                          }
+                          ExifInterface(file.path).apply {
+                              setAttribute(ExifInterface.TAG_ORIENTATION,orientation.toString());saveAttributes()
+                          }
+                          log("burst frame $name yaw=${frame.offset} quality=${frame.score} size=${frame.width}x${frame.height}")
+                      }
+                      writeFrame(c,"centre.jpg")
+                      for(sign in listOf(-1,1)){
+                          // Keep a bounded number of spaced views, prioritising outer coverage.
+                          val frames=sides.entries.filter { it.key*sign>0 && it.value.width==c.width && it.value.height==c.height && it.value.rotation==c.rotation }
+                              .sortedBy { abs(it.key) }.map { it.value }
+                          val chosen=if(frames.size>4)frames.filterIndexed { i,_->i!=1 } else frames
+                          for((i,frame) in chosen.withIndex()){
+                              val prefix=if(sign>0)"right" else "left"
+                              writeFrame(frame,"${prefix}_${i+1}.jpg")
+                          }
+                      }
+                      log("burst summary observed=$seen retained=${sides.size+1} elapsedMs=$elapsed resolution=${c.width}x${c.height}")
+                  }
+              }
+          }
+          ''')
+          a=src/'MainActivity.kt'
+          edit(a,'private var nativeCamera: WideCamera? = null','''private var nativeCamera: WideCamera? = null
+              private val analyzer=Executors.newSingleThreadExecutor()
+              private val poses=PoseHistory()
+              @Volatile private var burst: BurstFrames?=null
+              private var burstMotion:BurstMotion?=null
+              private var analysis:ImageAnalysis?=null
+              private var streamMode=false
+              private var streamDisabled=false
+              private var streamEnding=false
+              private var streamReady=false''')
+          edit(a,'worker.shutdown(); super.onDestroy()','analyzer.shutdown(); worker.shutdown(); super.onDestroy()')
+          edit(a,'super.onResume(); foreground=true; pose = null','super.onResume(); foreground=true; pose = null; poses.clear()')
+          edit(a,'val p = SweepTracker.fromMatrix(matrix); pose=p; poseTime=SystemClock.elapsedRealtime()','''val p = SweepTracker.fromMatrix(matrix); pose=p; poseTime=SystemClock.elapsedRealtime()
+                  poses.add(event.timestamp,p)
+                  if(streamMode&&burst!=null){
+                      val motion=burstMotion ?: return
+                      if(state==State.LEFT||state==State.RIGHT){
+                          val before=motion.stage
+                          val after=motion.update(p)
+                          progress.progress=(motion.progress*100).toInt()
+                          if(before!=after){
+                              root.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                              if(after==BurstMotion.Stage.RIGHT)change(State.RIGHT)
+                              else if(after==BurstMotion.Stage.DONE)finishBurst(generation)
+                          }
+                      }
+                      return
+                  }''')
+          edit(a,'    private fun startCamera() {','''    private fun startCamera() {
+                  if(isDestroyed||!engineReady||rotation==null||!foreground)return
+                  if(ContextCompat.checkSelfPermission(this,Manifest.permission.CAMERA)!=PackageManager.PERMISSION_GRANTED){
+                      permission.launch(Manifest.permission.CAMERA);return
+                  }
+                  if(startingCamera)return
+                  if(cameraStarted&&streamMode){change(State.READY);return}
+                  if(streamDisabled||preferFallback||prefs.getBoolean("compatibility",false)){
+                      startLegacyCamera();return
+                  }
+                  startingCamera=true;streamReady=false
+                  val epoch=++cameraEpoch
+                  change(State.LOADING)
+                  val future=ProcessCameraProvider.getInstance(this)
+                  future.addListener({
+                      if(isDestroyed||!foreground||epoch!=cameraEpoch)return@addListener
+                      try {
+                          val providerNow=future.get();provider=providerNow
+                          val live=Preview.Builder().setTargetRotation(Surface.ROTATION_0).build()
+                          // A requested 4:3 still-like stream; CameraX negotiates the actual size.
+                          val resolution=androidx.camera.core.resolutionselector.ResolutionSelector.Builder()
+                              .setAspectRatioStrategy(androidx.camera.core.resolutionselector.AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+                              .setResolutionStrategy(androidx.camera.core.resolutionselector.ResolutionStrategy(
+                                  android.util.Size(2400,1800),
+                                  androidx.camera.core.resolutionselector.ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)).build()
+                          val useCase=ImageAnalysis.Builder().setTargetRotation(Surface.ROTATION_0)
+                              .setResolutionSelector(resolution)
+                              .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                              .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888).build()
+                          providerNow.unbindAll();live.setSurfaceProvider(preview.surfaceProvider)
+                          useCase.setAnalyzer(analyzer){ image ->
+                              try {
+                                  val current=burst
+                                  if(current!=null)current.accept(image,poses.nearest(image.imageInfo.timestamp))
+                              } catch(e:Exception) {
+                                  android.util.Log.w("SelfieSweep","Burst frame skipped",e)
+                              } finally { image.close() }
+                          }
+                          val camera=providerNow.bindToLifecycle(this,CameraSelector.DEFAULT_FRONT_CAMERA,live,useCase)
+                          analysis=useCase;streamMode=true
+                          val zoom=camera.cameraInfo.zoomState.value?.minZoomRatio ?: 1f
+                          val setting=camera.cameraControl.setZoomRatio(zoom)
+                          setting.addListener({
+                              if(isDestroyed||!foreground||epoch!=cameraEpoch)return@addListener
+                              val result=runCatching{setting.get()}
+                              if(result.isFailure){fallbackFromBurst(epoch,"Burst zoom failed");return@addListener}
+                              cameraSummary="continuous CameraX YUV zoom=$zoom size=${useCase.resolutionInfo?.resolution}"
+                              streamReady=true;cameraStarted=true;startingCamera=false
+                              change(State.READY)
+                          },ContextCompat.getMainExecutor(this))
+                      } catch(e:Exception) {fallbackFromBurst(epoch,"Burst setup: $e")}
+                  },ContextCompat.getMainExecutor(this))
+                  handler.postDelayed({if(epoch==cameraEpoch&&startingCamera)fallbackFromBurst(epoch,"Burst startup timed out")},8000)
+              }
+              private fun fallbackFromBurst(epoch:Long,reason:String) {
+                  if(epoch!=cameraEpoch||isDestroyed)return
+                  android.util.Log.w("SelfieSweep",reason)
+                  streamDisabled=true;stopCamera();startLegacyCamera()
+              }
+              private fun startLegacyCamera() {''')
+          edit(a,'cameraEpoch++; nativeCamera?.close(); nativeCamera=null','''burst?.cancel();burst=null;burstMotion=null;streamEnding=false
+                  analysis?.clearAnalyzer();analysis=null;streamMode=false;streamReady=false
+                  cameraEpoch++; nativeCamera?.close(); nativeCamera=null''')
+          edit(a,'tracker.begin(p); saved=false; savedUri=null; centreOnly=false; take(State.CENTER)','''saved=false;savedUri=null;centreOnly=false
+                  if(streamMode&&streamReady){
+                      burst=BurstFrames(p);burstMotion=BurstMotion(p);streamEnding=false
+                      change(State.CENTER)
+                      val token=generation
+                      fun awaitCentre(){
+                          if(token!=generation||isDestroyed||burst==null)return
+                          if(burst?.hasCentre()==true){
+                              root.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                              change(State.LEFT)
+                          }else handler.postDelayed({awaitCentre()},20)
+                      }
+                      awaitCentre()
+                      handler.postDelayed({
+                          if(token==generation&&state==State.CENTER){
+                              streamDisabled=true;fail("No burst frames. Retake with compatibility capture.")
+                          }
+                      },1500)
+                      // A short timeout completes the available coverage rather than demanding repeated sweeps.
+                      handler.postDelayed({
+                          if(token==generation&&state in listOf(State.LEFT,State.RIGHT))finishBurst(token)
+                      },12000)
+                  }else{
+                      tracker.begin(p);take(State.CENTER)
+                  }''')
+          edit(a,'    private fun finishSide(left:Boolean,token:Long) {','''    private fun finishBurst(token:Long) {
+                  if(token!=generation||isDestroyed||streamEnding)return
+                  streamEnding=true;change(State.PROCESSING)
+                  // Permit the last already-exposed frame to reach the analyzer.
+                  handler.postDelayed({
+                      if(token!=generation||isDestroyed)return@postDelayed
+                      val dir=directory ?: return@postDelayed fail("Capture session unavailable.")
+                      process(dir,token)
+                  },120)
+              }
+              private fun finishSide(left:Boolean,token:Long) {''')
+          edit(a,'val keep=sessionDiagnostics','''val keep=sessionDiagnostics
+                  val frames=burst?.close()
+                  burst=null
+                  trace("processing start")''')
+          edit(a,'val wide=runCatching { Stitcher.stitchCandidates(dir,logger) }','''val wide=runCatching {
+                          frames?.write(dir,logger)
+                          Stitcher.stitchCandidates(dir,logger)
+                      }''')
+          edit(a,'version=0.5.1-alpha','version=0.6.0-alpha')
+          edit(a,'"Compatibility camera (CameraX)"','"Compatibility capture (individual photos)"')
+          edit(a,'if(changed && state==State.READY){preferFallback=checked[1];stopCamera();startCamera()}','if(changed && state==State.READY){preferFallback=checked[1];streamDisabled=false;stopCamera();startCamera()}')
+          s=src/'Stitcher.kt'
+          # Reduce registration cost at unchanged final rendering resolution.
+          edit(s,'1400.0 / max(w, h)','1000.0 / max(w, h)')
+          edit(s,'ORB.create(8000)','ORB.create(5000)')
+          edit(s,'SIFT.create(4000)','SIFT.create(2800)')
+          # Fewer candidate combinations; retain fallback alignment if direct registration fails.
+          edit(s,'for((a,b) in pairs.take(8)) {','for((a,b) in pairs.take(5)) {')
+          gradle=root/'app/build.gradle.kts'
+          edit(gradle,'versionCode = 7','versionCode = 8')
+          edit(gradle,'versionName = "0.5.1-alpha"','versionName = "0.6.0-alpha"')
+          (root/'app/src/test/java/com/selfiesweep/camera/BurstMotionTest.kt').write_text('''package com.selfiesweep.camera
+          import org.junit.Assert.*
+          import org.junit.Test
+          class BurstMotionTest {
+              @Test fun fastSweepDoesNotWaitForFramesOrLevel() {
+                  val m=BurstMotion(Pose(0.0,0.0,0.0))
+                  assertEquals(BurstMotion.Stage.LEFT,m.update(Pose(20.0,25.0,30.0)))
+                  assertEquals(BurstMotion.Stage.RIGHT,m.update(Pose(32.0,25.0,30.0)))
+                  assertEquals(BurstMotion.Stage.RIGHT,m.update(Pose(0.0,0.0,0.0)))
+                  assertEquals(BurstMotion.Stage.DONE,m.update(Pose(-31.0,-24.0,-20.0)))
+              }
+              @Test fun wrapAndNoReverseRequirement() {
+                  val m=BurstMotion(Pose(170.0,0.0,0.0))
+                  assertEquals(BurstMotion.Stage.RIGHT,m.update(Pose(-158.0,0.0,0.0)))
+                  assertEquals(BurstMotion.Stage.DONE,m.update(Pose(138.0,0.0,0.0)))
+              }
+              @Test fun boundedFrameBuckets() {
+                  assertEquals(0,BurstMotion.bucket(3.0))
+                  assertEquals(1,BurstMotion.bucket(8.0))
+                  assertEquals(-3,BurstMotion.bucket(-25.0))
+                  assertEquals(5,BurstMotion.bucket(48.0))
+                  assertEquals(0,BurstMotion.bucket(65.0))
+              }
+          }
+          ''')
+          print('V0.6 continuous YUV burst, bounded sharp-frame selection and motion-only completion prepared')
+          PYTHON
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
