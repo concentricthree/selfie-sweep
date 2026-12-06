@@ -2153,6 +2153,368 @@ jobs:
           ''')
           print('V0.6.1 adaptive seams, quality-aware frame ranking and experimental physical YUV with fallback prepared')
           PYTHON
+      - name: Apply V0.6.2 direct single-output Camera2 YUV burst
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          root=Path('selfie-sweep-build')
+          src=root/'app/src/main/java/com/selfiesweep/camera'
+          def edit(p,old,new):
+              s=p.read_text()
+              if s.count(old)!=1: raise SystemExit(f'V0.6.2 unexpected source {p.name}: {old[:120]} count={s.count(old)}')
+              p.write_text(s.replace(old,new,1))
+          (src/'NativeBurst.kt').write_text('''package com.selfiesweep.camera
+
+          import android.Manifest
+          import android.annotation.SuppressLint
+          import android.content.Context
+          import android.content.pm.PackageManager
+          import android.graphics.Bitmap
+          import android.graphics.ImageFormat
+          import android.graphics.Matrix
+          import android.hardware.camera2.*
+          import android.hardware.camera2.params.OutputConfiguration
+          import android.hardware.camera2.params.SessionConfiguration
+          import android.media.Image
+          import android.media.ImageReader
+          import android.os.*
+          import android.util.Size
+          import java.util.concurrent.Executor
+          import java.util.concurrent.atomic.AtomicBoolean
+          import kotlin.math.*
+
+          /**
+           * A single repeating YUV_420_888 stream. The preview is sampled from the SAME
+           * stream, so there is no preview+analysis stream combination to negotiate.
+           * Camera state lives on the main looper; pixels are consumed on a worker.
+           */
+          class NativeBurst(
+              private val context:Context,
+              private val onReady:(String)->Unit,
+              private val onFailure:(String)->Unit,
+              private val onPreview:(Bitmap)->Unit,
+              private val onFrame:(Image,Int)->Unit
+          ):AutoCloseable {
+              private data class Mode(val id:String,val physical:String?,val size:Size,val angle:Int,val zoom:Float,val fov:Double,val fps:Double)
+              private val manager=context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+              private val main=Handler(Looper.getMainLooper())
+              private val thread=HandlerThread("SelfieSweep-YUV").apply{start()}
+              private val frames=Handler(thread.looper)
+              private val posted=AtomicBoolean(false)
+              private var modes=emptyList<Mode>()
+              private var index=0
+              private var camera:CameraDevice?=null
+              private var session:CameraCaptureSession?=null
+              private var reader:ImageReader?=null
+              @Volatile private var epoch=0
+              @Volatile private var closed=false
+              @Volatile private var running=false
+              private var attempt=""
+              private val failures=mutableListOf<String>()
+              private var lastPreview=0L
+              private var firstFrame=0L
+              private var count=0
+              @Volatile private var actual=""
+
+              private fun choices():List<Mode> {
+                  val physical=mutableListOf<Mode>();val logical=mutableListOf<Mode>()
+                  for(id in manager.cameraIdList) {
+                      val l=manager.getCameraCharacteristics(id)
+                      if(l.get(CameraCharacteristics.LENS_FACING)!=CameraCharacteristics.LENS_FACING_FRONT)continue
+                      fun append(c:CameraCharacteristics,pid:String?) {
+                          val map=c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return
+                          val active=c.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
+                          val angle=c.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 270
+                          val portrait=angle%180!=0
+                          val calibration=c.get(CameraCharacteristics.LENS_INTRINSIC_CALIBRATION)
+                          val dimension=if(portrait)active.height() else active.width()
+                          val zoom=if(pid==null&&Build.VERSION.SDK_INT>=30)c.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)?.lower ?: 1f else 1f
+                          val fov=if(calibration!=null&&calibration.size>=2)CameraGeometry.field(dimension.toDouble(),calibration[if(portrait)1 else 0].toDouble(),zoom.toDouble()) else 0.0
+                          val sizes=map.getOutputSizes(ImageFormat.YUV_420_888)?.toList().orEmpty()
+                          val ratio=active.width().toDouble()/active.height()
+                          fun frameRate(s:Size):Double {
+                              val duration=runCatching{map.getOutputMinFrameDuration(ImageFormat.YUV_420_888,s)}.getOrDefault(0L)
+                              return if(duration>0)1e9/duration else 0.0
+                          }
+                          val viable=sizes.filter{it.width.toLong()*it.height in 900000L..8500000L}
+                          val list=if(viable.isEmpty())sizes else viable
+                          fun rank(s:Size,target:Double):Double {
+                              val area=s.width.toLong()*s.height
+                              val fps=frameRate(s)
+                              return abs(ln(s.width.toDouble()/s.height/ratio))*7+abs(ln(area/target))+
+                                  if(fps in 0.01..14.99)2.0 else 0.0
+                          }
+                          val first=list.minByOrNull{rank(it,4000000.0)} ?: return
+                          val safe=list.minByOrNull{rank(it,1900000.0)} ?: first
+                          val out=if(pid==null)logical else physical
+                          for(size in listOf(first,safe).distinct()){
+                              out.add(Mode(id,pid,size,angle,zoom,fov,frameRate(size)))
+                          }
+                      }
+                      runCatching{append(l,null)}
+                      for(pid in l.physicalCameraIds)runCatching{append(manager.getCameraCharacteristics(pid),pid)}
+                  }
+                  // Widest physical first, then logical at minimum zoom. Retain lower-res fallback.
+                  val wide=physical.sortedByDescending{it.fov}.firstOrNull()
+                  val logicalWide=logical.sortedByDescending{it.fov}.firstOrNull()
+                  val result=mutableListOf<Mode>()
+                  wide?.let{result.add(it)}
+                  logicalWide?.let{result.add(it);logical.filter{m->m.id==it.id&&m.size!=it.size}.firstOrNull()?.let(result::add)}
+                  wide?.let{physical.filter{m->m.physical==it.physical&&m.size!=it.size}.firstOrNull()?.let(result::add)}
+                  return result.distinct().take(4)
+              }
+              fun start() {
+                  if(closed)return
+                  modes=runCatching{choices()}.getOrElse{onFailure("Camera enumeration: $it");return}
+                  if(modes.isEmpty()){onFailure("No advertised front YUV output");return}
+                  tryNext()
+              }
+              @SuppressLint("MissingPermission")
+              private fun tryNext() {
+                  if(closed)return
+                  release()
+                  if(index>=modes.size){onFailure(failures.joinToString("; "));return}
+                  if(context.checkSelfPermission(Manifest.permission.CAMERA)!=PackageManager.PERMISSION_GRANTED){onFailure("Camera permission missing");return}
+                  val mode=modes[index++];val token=epoch
+                  attempt="id=${mode.id} physical=${mode.physical ?: "logical"} size=${mode.size} zoom=${mode.zoom} estimatedFov=${mode.fov} advertisedFps=${mode.fps}"
+                  actual="";firstFrame=0;count=0;lastPreview=0;running=false
+                  try {
+                      manager.openCamera(mode.id,object:CameraDevice.StateCallback(){
+                          override fun onOpened(d:CameraDevice) {
+                              if(closed||token!=epoch){d.close();return}
+                              camera=d;configure(d,mode,token)
+                          }
+                          override fun onDisconnected(d:CameraDevice){d.close();if(token==epoch)failed("Disconnected")}
+                          override fun onError(d:CameraDevice,error:Int){d.close();if(token==epoch)failed("Camera error $error")}
+                      },main)
+                      main.postDelayed({if(!closed&&token==epoch&&!running)failed("No valid YUV preview frames within 4.5 seconds")},4500)
+                  }catch(e:Exception){failed("Open: $e")}
+              }
+              private fun configure(d:CameraDevice,mode:Mode,token:Int) {
+                  try {
+                      val r=ImageReader.newInstance(mode.size.width,mode.size.height,ImageFormat.YUV_420_888,3)
+                      reader=r
+                      r.setOnImageAvailableListener({source->consume(source,mode,token)},frames)
+                      val out=OutputConfiguration(r.surface)
+                      mode.physical?.let{out.setPhysicalCameraId(it)}
+                      val cfg=SessionConfiguration(SessionConfiguration.SESSION_REGULAR,listOf(out),Executor{main.post(it)},object:CameraCaptureSession.StateCallback(){
+                          override fun onConfigured(s:CameraCaptureSession) {
+                              if(closed||token!=epoch){s.close();return}
+                              session=s
+                              try {
+                                  val c=manager.getCameraCharacteristics(mode.id)
+                                  val b=if(mode.physical==null)d.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+                                      else d.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW,setOf(mode.physical))
+                                  b.addTarget(r.surface)
+                                  b.set(CaptureRequest.CONTROL_MODE,CaptureRequest.CONTROL_MODE_AUTO)
+                                  b.set(CaptureRequest.CONTROL_AE_MODE,CaptureRequest.CONTROL_AE_MODE_ON)
+                                  b.set(CaptureRequest.CONTROL_AWB_MODE,CaptureRequest.CONTROL_AWB_MODE_AUTO)
+                                  if(c.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)?.contains(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)==true)
+                                      b.set(CaptureRequest.CONTROL_AF_MODE,CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                                  if(Build.VERSION.SDK_INT>=30&&c.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)!=null)
+                                      b.set(CaptureRequest.CONTROL_ZOOM_RATIO,mode.zoom)
+                                  if(Build.VERSION.SDK_INT>=30&&mode.physical!=null&&c.availablePhysicalCameraRequestKeys?.contains(CaptureRequest.CONTROL_ZOOM_RATIO)==true)
+                                      b.setPhysicalCameraKey(CaptureRequest.CONTROL_ZOOM_RATIO,1f,mode.physical)
+                                  if(c.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)?.contains(CaptureRequest.NOISE_REDUCTION_MODE_FAST)==true)
+                                      b.set(CaptureRequest.NOISE_REDUCTION_MODE,CaptureRequest.NOISE_REDUCTION_MODE_FAST)
+                                  if(c.get(CameraCharacteristics.DISTORTION_CORRECTION_AVAILABLE_MODES)?.contains(CaptureRequest.DISTORTION_CORRECTION_MODE_FAST)==true)
+                                      b.set(CaptureRequest.DISTORTION_CORRECTION_MODE,CaptureRequest.DISTORTION_CORRECTION_MODE_FAST)
+                                  // Do not request unsupported FPS ranges or force manual exposure.
+                                  s.setRepeatingRequest(b.build(),object:CameraCaptureSession.CaptureCallback(){
+                                      override fun onCaptureCompleted(session:CameraCaptureSession,request:CaptureRequest,result:TotalCaptureResult) {
+                                          if(token!=epoch||actual.isNotEmpty())return
+                                          val physical=mode.physical?.let{result.physicalCameraResults[it]}
+                                          actual="actualZoom=${if(Build.VERSION.SDK_INT>=30)result.get(CaptureResult.CONTROL_ZOOM_RATIO) else "unknown"} activePhysical=${result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)} crop=${physical?.get(CaptureResult.SCALER_CROP_REGION) ?: result.get(CaptureResult.SCALER_CROP_REGION)}"
+                                      }
+                                  },main)
+                              }catch(e:Exception){failed("Repeating request: $e")}
+                          }
+                          override fun onConfigureFailed(s:CameraCaptureSession){s.close();if(token==epoch)failed("Single YUV output rejected")}
+                      })
+                      d.createCaptureSession(cfg)
+                  }catch(e:Exception){failed("Session: $e")}
+              }
+              private fun consume(r:ImageReader,mode:Mode,token:Int) {
+                  if(closed||token!=epoch)return
+                  try {
+                      r.acquireLatestImage()?.use { image ->
+                          if(closed||token!=epoch)return
+                          val now=SystemClock.elapsedRealtime()
+                          if(firstFrame==0L)firstFrame=now
+                          count++
+                          // The burst callback copies only selected frames; ImageReader is always closed promptly.
+                          onFrame(image,mode.angle)
+                          if(now-lastPreview<65||!posted.compareAndSet(false,true))return
+                          lastPreview=now
+                          val bitmap=try{preview(image,mode.angle)}catch(e:Exception){posted.set(false);throw e}
+                          val fps=if(now>firstFrame)1000.0*(count-1)/(now-firstFrame) else 0.0
+                          main.post{
+                              posted.set(false)
+                              if(closed||token!=epoch){bitmap.recycle();return@post}
+                              onPreview(bitmap)
+                              if(!running&&count>=3){
+                                  running=true
+                                  onReady("native Camera2 continuous YUV $attempt $actual observedStartupFps=${"%.1f".format(java.util.Locale.US,fps)} crop=${bitmap.width}x${bitmap.height} previousAttempts=${failures.joinToString("; ")}")
+                              }
+                          }
+                      }
+                  }catch(e:Exception){
+                      if(!closed&&token==epoch)android.util.Log.w("SelfieSweep","Native YUV frame skipped",e)
+                  }
+              }
+              // Sample the true YUV frame into a small preview, preserving colour, field of view and mirroring.
+              private fun preview(image:Image,angle:Int):Bitmap {
+                  val rect=image.cropRect;val scale=min(1.0,480.0/max(rect.width(),rect.height()))
+                  val w=max(1,(rect.width()*scale).roundToInt());val h=max(1,(rect.height()*scale).roundToInt())
+                  val p=image.planes;val yb=p[0].buffer;val ub=p[1].buffer;val vb=p[2].buffer
+                  val y0=yb.position();val u0=ub.position();val v0=vb.position()
+                  val argb=IntArray(w*h)
+                  for(y in 0 until h){
+                      val sy=rect.top+(y.toLong()*rect.height()/h).toInt()
+                      val yr=y0+sy*p[0].rowStride;val ur=u0+(sy/2)*p[1].rowStride;val vr=v0+(sy/2)*p[2].rowStride
+                      for(x in 0 until w){
+                          val sx=rect.left+(x.toLong()*rect.width()/w).toInt()
+                          val l=max(0,(yb.get(yr+sx*p[0].pixelStride).toInt() and 255)-16)
+                          val u=(ub.get(ur+sx/2*p[1].pixelStride).toInt() and 255)-128
+                          val v=(vb.get(vr+sx/2*p[2].pixelStride).toInt() and 255)-128
+                          val red=((298*l+409*v+128) shr 8).coerceIn(0,255)
+                          val green=((298*l-100*u-208*v+128) shr 8).coerceIn(0,255)
+                          val blue=((298*l+516*u+128) shr 8).coerceIn(0,255)
+                          argb[y*w+x]=(255 shl 24) or (red shl 16) or (green shl 8) or blue
+                      }
+                  }
+                  val raw=Bitmap.createBitmap(argb,w,h,Bitmap.Config.ARGB_8888)
+                  val matrix=Matrix().apply{postRotate(angle.toFloat());postScale(-1f,1f)}
+                  val result=Bitmap.createBitmap(raw,0,0,w,h,matrix,true)
+                  if(result!==raw)raw.recycle()
+                  return result
+              }
+              private fun failed(reason:String) {
+                  if(closed)return
+                  failures.add("$attempt: $reason")
+                  val wasRunning=running
+                  release()
+                  if(wasRunning){onFailure(failures.joinToString("; "));return}
+                  main.postDelayed({if(!closed)tryNext()},200)
+              }
+              private fun release() {
+                  epoch++;running=false
+                  runCatching{session?.close()};session=null
+                  runCatching{camera?.close()};camera=null
+                  runCatching{reader?.close()};reader=null
+              }
+              override fun close() {
+                  if(closed)return
+                  closed=true;release();thread.quitSafely()
+              }
+          }
+          ''')
+          b=src/'BurstFrames.kt'
+          edit(b,'    /** Must be invoked from the camera analyzer thread. */','''    private data class Plane(val buffer:java.nio.ByteBuffer,val rowStride:Int,val pixelStride:Int)
+              fun accept(image:ImageProxy,pose:Pose?) {
+                  acceptRaw(image.format,image.cropRect,image.imageInfo.rotationDegrees,image.planes.map{Plane(it.buffer,it.rowStride,it.pixelStride)},pose)
+              }
+              fun acceptNative(image:android.media.Image,rotation:Int,pose:Pose?) {
+                  acceptRaw(image.format,image.cropRect,rotation,image.planes.map{Plane(it.buffer,it.rowStride,it.pixelStride)},pose)
+              }
+              /** Must be invoked from the camera analyzer thread. */''')
+          q=b.read_text()
+          start=q.index('fun accept(image:ImageProxy,pose:Pose?) {',q.index('/** Must be invoked from the camera analyzer thread. */'))
+          end=q.index('val yaw=',start)
+          q=q[:start]+'''private fun acceptRaw(format:Int,cropRect:Rect,rotation:Int,planes:List<Plane>,pose:Pose?) {
+                  if(pose==null||format!=ImageFormat.YUV_420_888)return
+                  '''+q[end:]
+          b.write_text(q)
+          edit(b,'val timestamp=image.imageInfo.timestamp','')
+          edit(b,'val p=image.planes[0]','val p=planes[0]')
+          edit(b,'val crop=image.cropRect','val crop=cropRect')
+          edit(b,'val rect=image.cropRect','val rect=cropRect')
+          edit(b,'val plane=image.planes[index]','val plane=planes[index]')
+          edit(b,'Frame(bytes,w,h,image.imageInfo.rotationDegrees,yaw,score)','Frame(bytes,w,h,rotation,yaw,score)')
+          # Copy chroma by rows rather than millions of per-pixel native ByteBuffer calls.
+          edit(b,'var pos=base+(y+row)*plane.rowStride+x*plane.pixelStride','''val rowBytes=ByteArray((width-1)*plane.pixelStride+1)
+                              buf.position(base+(y+row)*plane.rowStride+x*plane.pixelStride);buf.get(rowBytes)''')
+          edit(b,'bytes[out]=buf.get(pos);out+=skip;pos+=plane.pixelStride','bytes[out]=rowBytes[col*plane.pixelStride];out+=skip')
+          edit(b,'val p=planes[0];val b=p.buffer;val base=b.position()','val p=planes[0];val b=p.buffer;val base=b.position()')
+          a=src/'MainActivity.kt'
+          edit(a,'private var streamReady=false','''private var streamReady=false
+              private var directBurst:NativeBurst?=null
+              private var directSkipped=false
+              private lateinit var burstPreview:ImageView
+              private var burstBitmap:Bitmap?=null''')
+          # Migrate the old compatibility setting; explicitly try burst on this new version.
+          q=a.read_text().replace('"compatibility"','"compatibility_v062"')
+          a.write_text(q)
+          # Replace startCamera wrapper while preserving existing CameraX stream attempt.
+          edit(a,'    private fun startCamera() {','''    private fun startCamera() {
+                  if(isDestroyed||!engineReady||rotation==null||!foreground)return
+                  if(ContextCompat.checkSelfPermission(this,Manifest.permission.CAMERA)!=PackageManager.PERMISSION_GRANTED){
+                      permission.launch(Manifest.permission.CAMERA);return
+                  }
+                  if(startingCamera)return
+                  if(cameraStarted&&streamMode){change(State.READY);return}
+                  if(directSkipped||streamDisabled||preferFallback||prefs.getBoolean("compatibility_v062",false)){
+                      startCameraXStream();return
+                  }
+                  startingCamera=true;streamReady=false
+                  val epoch=++cameraEpoch
+                  val direct=NativeBurst(this,
+                      onReady={description->
+                          if(epoch==cameraEpoch&&!isDestroyed&&foreground){
+                              cameraSummary=description;streamMode=true;streamReady=true;cameraStarted=true;startingCamera=false
+                              change(State.READY)
+                          }
+                      },
+                      onFailure={reason->
+                          if(epoch==cameraEpoch&&!isDestroyed&&foreground){
+                              cameraAttempts.append("direct Camera2: ").append(reason).append("; ")
+                              directSkipped=true
+                              val active=state in listOf(State.CENTER,State.LEFT,State.RIGHT)
+                              stopCamera()
+                              if(active)fail("Burst interrupted. Retake.")
+                              else startCameraXStream()
+                          }
+                      },
+                      onPreview={bitmap->
+                          if(epoch!=cameraEpoch||isDestroyed||!foreground)bitmap.recycle()
+                          else{
+                              // Do not recycle displayed bitmaps while the render thread may still use them.
+                              burstPreview.setImageBitmap(bitmap);burstBitmap=bitmap
+                          }
+                      },
+                      onFrame={image,angle->
+                          burst?.acceptNative(image,angle,poses.nearest(image.timestamp))
+                      }
+                  )
+                  directBurst=direct
+                  change(State.LOADING);direct.start()
+              }
+              @androidx.annotation.OptIn(markerClass=[androidx.camera.camera2.interop.ExperimentalCamera2Interop::class])
+              private fun startCameraXStream() {''')
+          edit(a,'burst?.cancel();burst=null;burstMotion=null;streamEnding=false','''burst?.cancel();burst=null;burstMotion=null;streamEnding=false
+                  directBurst?.close();directBurst=null
+                  if(::burstPreview.isInitialized)burstPreview.setImageDrawable(null)
+                  burstBitmap=null''')
+          edit(a,'if(nativeCamera?.isReady!=true && preview.previewStreamState.value!=PreviewView.StreamState.STREAMING)','if(!(directBurst!=null&&streamReady) && nativeCamera?.isReady!=true && preview.previewStreamState.value!=PreviewView.StreamState.STREAMING)')
+          edit(a,'frame.addView(nativePreview,FrameLayout.LayoutParams(-1,-1,Gravity.CENTER))','''frame.addView(nativePreview,FrameLayout.LayoutParams(-1,-1,Gravity.CENTER))
+                  burstPreview=ImageView(this).apply { scaleType=ImageView.ScaleType.FIT_CENTER;visibility=View.INVISIBLE;contentDescription="Continuous selfie preview" }
+                  frame.addView(burstPreview,FrameLayout.LayoutParams(-1,-1))''')
+          edit(a,'preview.visibility=if(live && nativeCamera==null) View.VISIBLE else View.INVISIBLE','''preview.visibility=if(live && nativeCamera==null && directBurst==null) View.VISIBLE else View.INVISIBLE
+                  burstPreview.visibility=if(live && directBurst!=null) View.VISIBLE else View.INVISIBLE''')
+          edit(a,'if(physicalAttempt!=null)physicalSkipped=true else streamDisabled=true','if(directBurst!=null)directSkipped=true else if(physicalAttempt!=null)physicalSkipped=true else streamDisabled=true')
+          edit(a,'preferFallback=checked[1];streamDisabled=false;physicalSkipped=false;stopCamera();startCamera()','preferFallback=checked[1];streamDisabled=false;physicalSkipped=false;directSkipped=false;stopCamera();startCamera()')
+          edit(a,'version=0.6.1-alpha','version=0.6.2-alpha')
+          # Keep attempt details even when a legacy camera overwrites its summary.
+          edit(a,'$cameraSummary sensor=${rotation?.name}','captureEngine=${if(streamMode)"continuous-YUV" else "individual-JPEG"} $cameraSummary attempts=$cameraAttempts sensor=${rotation?.name}')
+          edit(a,'val frames=burst?.close()','''val frames=burst?.close()
+                  trace("capture engine=${if(frames!=null)"continuous-YUV" else "individual-JPEG"}")''')
+          gradle=root/'app/build.gradle.kts'
+          edit(gradle,'versionCode = 9','versionCode = 10')
+          edit(gradle,'versionName = "0.6.1-alpha"','versionName = "0.6.2-alpha"')
+          print('V0.6.2 native single-output YUV stream, same-stream preview and explicit fallback diagnostics prepared')
+          PYTHON
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
