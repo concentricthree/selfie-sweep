@@ -2567,7 +2567,7 @@ jobs:
                   }
                   preferFallback=false;streamDisabled=false
                   startupDecision("attempt CameraX YUV physicalSkipped=$physicalSkipped")''')
-          edit(a,'val choice=physicalAttempt','val choice=physicalAttempt\n                  startupDecision("CameraX YUV target physical=${choice?.physical ?: "logical"} size=${choice?.size}")')
+          edit(a,'val choice=physicalAttempt','val choice=physicalAttempt;startupDecision("CameraX YUV target physical=${choice?.physical ?: "logical"} size=${choice?.size}")')
           edit(a,'val current=burst','val current=if(epoch==cameraEpoch)burst else null')
           edit(a,'streamFrameSize="${image.width}x${image.height} crop=${image.cropRect}"','if(epoch==cameraEpoch)streamFrameSize="${image.width}x${image.height} crop=${image.cropRect}"')
           edit(a,'streamFrameSeen=true','if(epoch==cameraEpoch)streamFrameSeen=true')
@@ -2682,7 +2682,7 @@ jobs:
                   }
                   // Compare narrow bands near the seam rather than the foreground in the middle.''')
           edit(s,'val strip=Rect(if(left)w else 2*w-band,0,band,h)','val top=selectedCrop?.y ?: 0;val seamHeight=selectedCrop?.h ?: h\n                  val strip=Rect(if(left)w else 2*w-band,top,band,seamHeight)')
-          edit(s,'val path=seamPath(destStrip,sideStrip,validStrip,left,m)','val path=seamPath(destStrip,sideStrip,validStrip,left,m,true,top,h) ?: error("No seam passes final quality limits")\n                  log("validated seam cost=${path.meanCost}")')
+          edit(s,'val path=seamPath(destStrip,sideStrip,validStrip,left,m)','val path=seamPath(destStrip,sideStrip,validStrip,left,m,true,top,h) ?: error("No seam passes final quality limits"); log("validated seam cost=${path.meanCost}")')
           q=s.read_text();i=q.index('for(y in 0 until h){',q.index('val srcRow=ByteArray(band*3)'));s.write_text(q[:i]+q[i:].replace('for(y in 0 until h){','for(y in 0 until seamHeight){',1))
           edit(s,'val boundary=if(path==null)0.0 else {','val boundary=run {')
           edit(s,'val fy=y.toDouble()*(path.columns.size-1)/max(1,h-1)','val fy=y.toDouble()*(path.columns.size-1)/max(1,seamHeight-1)')
