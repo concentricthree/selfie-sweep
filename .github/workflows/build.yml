@@ -1894,6 +1894,265 @@ jobs:
           ''')
           print('V0.6 continuous YUV burst, bounded sharp-frame selection and motion-only completion prepared')
           PYTHON
+      - name: Apply V0.6.1 adaptive seams and widest physical YUV experiment
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          root=Path('selfie-sweep-build')
+          src=root/'app/src/main/java/com/selfiesweep/camera'
+          def edit(p,old,new):
+              s=p.read_text()
+              if s.count(old)!=1: raise SystemExit(f'V0.6.1 unexpected source {p.name}: {old[:120]} count={s.count(old)}')
+              p.write_text(s.replace(old,new,1))
+          (src/'AdaptiveSeam.kt').write_text('''package com.selfiesweep.camera
+
+          import kotlin.math.abs
+
+          /** A bounded, low-resolution seam through real overlapping pixels. */
+          object AdaptiveSeam {
+              data class Path(val columns:IntArray,val meanCost:Double)
+              fun solve(cost:FloatArray,width:Int,height:Int):Path? {
+                  require(width>0 && height>0 && cost.size==width*height)
+                  val back=IntArray(cost.size)
+                  var prev=FloatArray(width){cost[it]}
+                  for(y in 1 until height) {
+                      val next=FloatArray(width)
+                      for(x in 0 until width) {
+                          var best=Float.POSITIVE_INFINITY;var at=x
+                          for(px in maxOf(0,x-2)..minOf(width-1,x+2)) {
+                              val v=prev[px]+abs(px-x)*.8f
+                              if(v<best){best=v;at=px}
+                          }
+                          next[x]=cost[y*width+x]+best;back[y*width+x]=at
+                      }
+                      prev=next
+                  }
+                  var x=prev.indices.minByOrNull { prev[it] } ?: return null
+                  if(!prev[x].isFinite()||prev[x]>=10000f)return null
+                  val path=IntArray(height);var total=0.0
+                  for(y in height-1 downTo 0) {
+                      path[y]=x;total+=cost[y*width+x];x=back[y*width+x]
+                  }
+                  return Path(path,total/height)
+              }
+          }
+          ''')
+          (src/'PhysicalBurst.kt').write_text('''package com.selfiesweep.camera
+
+          import android.content.Context
+          import android.graphics.ImageFormat
+          import android.hardware.camera2.CameraCharacteristics
+          import android.hardware.camera2.CameraManager
+          import android.util.Size
+          import kotlin.math.*
+
+          /** Rank advertised sensor coverage, not the manufacturer's UI zoom label. */
+          object PhysicalBurst {
+              data class Choice(val logical:String,val physical:String,val size:Size,val fov:Double)
+              fun choose(context:Context):Choice? {
+                  val manager=context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+                  var best:Choice?=null
+                  for(id in manager.cameraIdList) {
+                      val logical=manager.getCameraCharacteristics(id)
+                      if(logical.get(CameraCharacteristics.LENS_FACING)!=CameraCharacteristics.LENS_FACING_FRONT)continue
+                      for(pid in logical.physicalCameraIds) {
+                          try {
+                              val c=manager.getCameraCharacteristics(pid)
+                              val active=c.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: continue
+                              val k=c.get(CameraCharacteristics.LENS_INTRINSIC_CALIBRATION)
+                              val orientation=c.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 270
+                              val portrait=orientation%180!=0
+                              val pixels=if(portrait)active.height() else active.width()
+                              val fov=if(k!=null&&k.size>=2)CameraGeometry.field(pixels.toDouble(),k[if(portrait)1 else 0].toDouble(),1.0)
+                                  else {
+                                      val mm=c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE) ?: continue
+                                      val focal=c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: continue
+                                      CameraGeometry.field((if(portrait)mm.height else mm.width).toDouble(),focal.toDouble(),1.0)
+                                  }
+                              if(fov<=0)continue
+                              val map=c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: continue
+                              val sizes=map.getOutputSizes(ImageFormat.YUV_420_888) ?: continue
+                              val aspect=active.width().toDouble()/active.height()
+                              val options=sizes.filter { it.width.toLong()*it.height in 1000000L..6500000L }
+                              val size=(if(options.isNotEmpty())options else sizes.toList()).minByOrNull {
+                                  val area=it.width.toLong()*it.height
+                                  abs(ln(it.width.toDouble()/it.height/aspect))*5+abs(ln(area/4320000.0))
+                              } ?: continue
+                              if(best==null||fov>best.fov)best=Choice(id,pid,size,fov)
+                          }catch(_:Exception){ }
+                      }
+                  }
+                  return best
+              }
+          }
+          ''')
+          s=src/'Stitcher.kt'
+          edit(s,'private data class Candidate(val file:File,val alignment:Alignment,val sharpness:Double)','private data class Candidate(val file:File,val alignment:Alignment,val sharpness:Double,val seamCost:Double)')
+          edit(s,'result.add(Candidate(file,Alignment(outer.keep(accepted.h.clone()),accepted.shift),quality))','''val seam=estimateSeam(centre,side,accepted,local)
+                                  log("${file.name} seamCost=$seam")
+                                  result.add(Candidate(file,Alignment(outer.keep(accepted.h.clone()),accepted.shift),quality,seam))''')
+          edit(s,'return result.sortedByDescending { abs(it.alignment.shift) * min(1.0,sqrt(it.sharpness/60.0)) }.take(4)','''return result.sortedByDescending { abs(it.alignment.shift) * min(1.0,sqrt(it.sharpness/60.0)) / (1.0+it.seamCost/9.0) }.take(4)''')
+          edit(s,'(2*min(abs(it.first.alignment.shift),abs(it.second.alignment.shift))+.25*max(abs(it.first.alignment.shift),abs(it.second.alignment.shift)))*min(1.0,sqrt(min(it.first.sharpness,it.second.sharpness)/60.0))','''(2*min(abs(it.first.alignment.shift),abs(it.second.alignment.shift))+.25*max(abs(it.first.alignment.shift),abs(it.second.alignment.shift)))*min(1.0,sqrt(min(it.first.sharpness,it.second.sharpness)/60.0))/(1.0+(it.first.seamCost+it.second.seamCost)/18.0)''')
+          edit(s,'    private fun sharpness(image:Mat):Double','''    private fun seamPath(centre:Mat,side:Mat,valid:Mat,left:Boolean,scope:Mats):AdaptiveSeam.Path? {
+                  val sw=90;val sh=min(600,centre.rows())
+                  val c=scope.keep(Mat());val b=scope.keep(Mat());val v=scope.keep(Mat())
+                  Imgproc.resize(centre,c,Size(sw.toDouble(),sh.toDouble()),0.0,0.0,Imgproc.INTER_AREA)
+                  Imgproc.resize(side,b,Size(sw.toDouble(),sh.toDouble()),0.0,0.0,Imgproc.INTER_AREA)
+                  Imgproc.resize(valid,v,Size(sw.toDouble(),sh.toDouble()),0.0,0.0,Imgproc.INTER_NEAREST)
+                  if(!left){Core.flip(c,c,1);Core.flip(b,b,1);Core.flip(v,v,1)}
+                  val ca=ByteArray(sw*sh*3);val ba=ByteArray(ca.size);val mask=ByteArray(sw*sh)
+                  c.get(0,0,ca);b.get(0,0,ba);v.get(0,0,mask)
+                  val raw=FloatArray(sw*sh)
+                  for(i in raw.indices){
+                      var d=0
+                      for(k in 0..2)d+=abs((ca[3*i+k].toInt() and 255)-(ba[3*i+k].toInt() and 255))
+                      raw[i]=d/3f
+                  }
+                  val costs=scope.keep(Mat(sh,sw,CvType.CV_32F));costs.put(0,0,raw)
+                  Imgproc.GaussianBlur(costs,costs,Size(5.0,5.0),0.0);costs.get(0,0,raw)
+                  for(y in 0 until sh)for(x in 0 until sw){
+                      val i=y*sw+x
+                      if(mask[i].toInt()==0)raw[i]=10000f
+                      else raw[i]+=x*.045f+if(y>=sh*.50&&x>=sw*.55)30f else 0f
+                  }
+                  return AdaptiveSeam.solve(raw,sw,sh)
+              }
+              private fun estimateSeam(centre:Mat,side:Mat,a:Alignment,m:Mats):Double {
+                  val w=centre.cols();val h=centre.rows();val scale=min(1.0,600.0/h)
+                  val sw=max(1,round(w*scale).toInt());val sh=max(1,round(h*scale).toInt())
+                  val c=m.keep(Mat());val b=m.keep(Mat())
+                  Imgproc.resize(centre,c,Size(sw.toDouble(),sh.toDouble()),0.0,0.0,Imgproc.INTER_AREA)
+                  Imgproc.resize(side,b,c.size(),0.0,0.0,Imgproc.INTER_AREA)
+                  val down=m.keep(Mat.eye(3,3,CvType.CV_64F));down.put(0,0,sw.toDouble()/w);down.put(1,1,sh.toDouble()/h)
+                  val up=m.keep(Mat.eye(3,3,CvType.CV_64F));up.put(0,0,w.toDouble()/sw);up.put(1,1,h.toDouble()/sh)
+                  val tmp=m.keep(Mat());val transform=m.keep(Mat());val empty=m.keep(Mat())
+                  Core.gemm(a.h,up,1.0,empty,0.0,tmp);Core.gemm(down,tmp,1.0,empty,0.0,transform)
+                  val warped=m.keep(Mat());Imgproc.warpPerspective(b,warped,transform,c.size())
+                  val mask=m.keep(Mat(sh,sw,CvType.CV_8UC1,Scalar.all(255.0)));val valid=m.keep(Mat())
+                  Imgproc.warpPerspective(mask,valid,transform,c.size(),Imgproc.INTER_NEAREST,Core.BORDER_CONSTANT,Scalar.all(0.0))
+                  val band=max(1,(sw*.20).toInt());val x=if(a.shift<0)0 else sw-band
+                  val rect=Rect(x,0,band,sh)
+                  val ref=m.keep(c.submat(rect));val candidate=m.keep(warped.submat(rect));val v=m.keep(valid.submat(rect))
+                  if(Core.countNonZero(v)<band*sh*.45)return 100.0
+                  val cm=Core.mean(ref,v).\x60val\x60;val bm=Core.mean(candidate,v).\x60val\x60
+                  Core.add(candidate,Scalar((cm[0]-bm[0]).coerceIn(-24.0,24.0),(cm[1]-bm[1]).coerceIn(-24.0,24.0),(cm[2]-bm[2]).coerceIn(-24.0,24.0)),candidate)
+                  return seamPath(ref,candidate,v,a.shift<0,m)?.meanCost ?: 100.0
+              }
+              private fun sharpness(image:Mat):Double'''.replace('\\x60',chr(96)))
+          q=s.read_text()
+          start=q.index('        val feather=max(2,(w*.075).toInt())')
+          end=q.index('\n    }',start)
+          q=q[:start]+'''        // Use a narrow adaptive path inside the centre edge, never the protected central 60%.
+                  val band=max(2,(w*.20).toInt())
+                  val left=a.shift<0
+                  val strip=Rect(if(left)w else 2*w-band,0,band,h)
+                  val sideStrip=m.keep(warped.submat(strip));val destStrip=m.keep(canvas.submat(strip))
+                  val validStrip=m.keep(valid.submat(strip))
+                  val path=seamPath(destStrip,sideStrip,validStrip,left,m)
+                  val srcRow=ByteArray(band*3);val dstRow=ByteArray(band*3);val maskRow=ByteArray(band)
+                  val feather=max(3,(w*.008).toInt())
+                  for(y in 0 until h){
+                      sideStrip.get(y,0,srcRow);destStrip.get(y,0,dstRow);validStrip.get(y,0,maskRow)
+                      val boundary=if(path==null)0.0 else {
+                          val fy=y.toDouble()*(path.columns.size-1)/max(1,h-1)
+                          val lo=fy.toInt();val hi=min(path.columns.lastIndex,lo+1)
+                          (path.columns[lo]+(path.columns[hi]-path.columns[lo])*(fy-lo))*band/90.0
+                      }
+                      // An edge-connected, valid extension only. Never overwrite the central core.
+                      for(inward in 0 until band){
+                          val x=if(left)inward else band-1-inward
+                          if(maskRow[x].toInt()==0)break
+                          val distance=boundary-inward
+                          if(distance < -feather)break
+                          val offset=x*3
+                          var difference=0
+                          for(k in 0..2)difference+=abs((srcRow[offset+k].toInt() and 255)-(dstRow[offset+k].toInt() and 255))
+                          val alpha=if(difference/3>24) { if(distance>0)1.0 else 0.0 }
+                              else ((distance+feather)/(2*feather)).coerceIn(0.0,1.0)
+                          for(k in 0..2) {
+                              val a0=srcRow[offset+k].toInt() and 255;val b0=dstRow[offset+k].toInt() and 255
+                              dstRow[offset+k]=(a0*alpha+b0*(1-alpha)).roundToInt().coerceIn(0,255).toByte()
+                          }
+                      }
+                      destStrip.put(y,0,dstRow)
+                  }'''+q[end:]
+          s.write_text(q)
+          a=src/'MainActivity.kt'
+          edit(a,'private var streamReady=false','''private var streamReady=false
+              private var physicalSkipped=false
+              private var physicalAttempt:PhysicalBurst.Choice?=null
+              @Volatile private var streamFrameSeen=false
+              @Volatile private var streamFrameSize=""
+              private val cameraAttempts=StringBuilder()''')
+          # The experimental CameraX interop method is present in 1.4.2.
+          edit(a,'    private fun startCamera() {','''    @androidx.annotation.OptIn(markerClass=[androidx.camera.camera2.interop.ExperimentalCamera2Interop::class])
+              private fun startCamera() {''')
+          edit(a,'startingCamera=true;streamReady=false','startingCamera=true;streamReady=false;streamFrameSeen=false;streamFrameSize=""')
+          edit(a,'val live=Preview.Builder().setTargetRotation(Surface.ROTATION_0).build()','''physicalAttempt=if(physicalSkipped)null else runCatching { PhysicalBurst.choose(this) }.getOrNull()
+                          val choice=physicalAttempt
+                          val liveBuilder=Preview.Builder().setTargetRotation(Surface.ROTATION_0)
+                          if(choice!=null)androidx.camera.camera2.interop.Camera2Interop.Extender(liveBuilder).setPhysicalCameraId(choice.physical)
+                          val live=liveBuilder.build()''')
+          edit(a,'android.util.Size(2400,1800),','choice?.size ?: android.util.Size(2400,1800),')
+          edit(a,'val useCase=ImageAnalysis.Builder().setTargetRotation(Surface.ROTATION_0)','val analysisBuilder=ImageAnalysis.Builder().setTargetRotation(Surface.ROTATION_0)')
+          edit(a,'.setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888).build()','''.setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
+                          if(choice!=null)androidx.camera.camera2.interop.Camera2Interop.Extender(analysisBuilder).setPhysicalCameraId(choice.physical)
+                          val useCase=analysisBuilder.build()''')
+          edit(a,'val current=burst','''streamFrameSize="${image.width}x${image.height} crop=${image.cropRect}"
+                                  streamFrameSeen=true
+                                  val current=burst
+                                  ''')
+          edit(a,'val camera=providerNow.bindToLifecycle(this,CameraSelector.DEFAULT_FRONT_CAMERA,live,useCase)','''val selector=if(choice==null)CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.Builder()
+                              .requireLensFacing(CameraSelector.LENS_FACING_FRONT)
+                              .addCameraFilter { infos -> infos.filter {
+                                  androidx.camera.camera2.interop.Camera2CameraInfo.from(it).cameraId==choice.logical
+                              } }.build()
+                          val camera=providerNow.bindToLifecycle(this,selector,live,useCase)''')
+          edit(a,'val zoom=camera.cameraInfo.zoomState.value?.minZoomRatio ?: 1f','val zoom=if(choice!=null)1f else camera.cameraInfo.zoomState.value?.minZoomRatio ?: 1f')
+          edit(a,'cameraSummary="continuous CameraX YUV zoom=$zoom size=${useCase.resolutionInfo?.resolution}"\n                    streamReady=true;cameraStarted=true;startingCamera=false\n                    change(State.READY)','''fun awaitStream(){
+                                  if(epoch!=cameraEpoch||isDestroyed||!foreground)return
+                                  if(!streamFrameSeen){handler.postDelayed({awaitStream()},40);return}
+                                  cameraSummary="continuous CameraX YUV physical=${choice?.physical ?: "logical"} zoom=$zoom frame=$streamFrameSize attempts=$cameraAttempts"
+                                  streamReady=true;cameraStarted=true;startingCamera=false
+                                  change(State.READY)
+                              }
+                              awaitStream()''')
+          edit(a,'streamDisabled=true;stopCamera();startLegacyCamera()','''cameraAttempts.append(reason).append("; ")
+                  val retryPhysical=physicalAttempt!=null&&!physicalSkipped
+                  stopCamera()
+                  if(retryPhysical){physicalSkipped=true;startCamera()}
+                  else {streamDisabled=true;startLegacyCamera()}''')
+          edit(a,'streamDisabled=true;fail("No burst frames. Retake with compatibility capture.")','''if(physicalAttempt!=null)physicalSkipped=true else streamDisabled=true
+                              fail("No burst frames. Retake.")''')
+          edit(a,'preferFallback=checked[1];streamDisabled=false;stopCamera();startCamera()','preferFallback=checked[1];streamDisabled=false;physicalSkipped=false;stopCamera();startCamera()')
+          edit(a,'version=0.6.0-alpha','version=0.6.1-alpha')
+          gradle=root/'app/build.gradle.kts'
+          edit(gradle,'versionCode = 8','versionCode = 9')
+          edit(gradle,'versionName = "0.6.0-alpha"','versionName = "0.6.1-alpha"')
+          (root/'app/src/test/java/com/selfiesweep/camera/AdaptiveSeamTest.kt').write_text('''package com.selfiesweep.camera
+          import org.junit.Assert.*
+          import org.junit.Test
+          class AdaptiveSeamTest {
+              @Test fun followsLowCostRegion() {
+                  val w=12;val h=10
+                  val cost=FloatArray(w*h){40f}
+                  for(y in 0 until h)cost[y*w+minOf(10,y+1)]=1f
+                  val p=AdaptiveSeam.solve(cost,w,h)!!
+                  assertTrue(p.meanCost<2)
+                  assertEquals(1,p.columns.first())
+                  assertEquals(10,p.columns.last())
+              }
+              @Test fun rejectsInvalidRows() {
+                  val cost=FloatArray(25){1f}
+                  for(x in 0 until 5)cost[10+x]=10000f
+                  assertNull(AdaptiveSeam.solve(cost,5,5))
+              }
+          }
+          ''')
+          print('V0.6.1 adaptive seams, quality-aware frame ranking and experimental physical YUV with fallback prepared')
+          PYTHON
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
