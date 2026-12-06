@@ -1348,6 +1348,180 @@ jobs:
           ''')
           print('V0.5 native camera, compatibility fallback, simplified controls and balanced crop prepared')
           PYTHON
+      - name: Apply V0.5.1 silent one-pass mirrored selfie guidance
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          root=Path('selfie-sweep-build')
+          src=root/'app/src/main/java/com/selfiesweep/camera'
+          def edit(p,old,new):
+              s=p.read_text()
+              if s.count(old)!=1: raise SystemExit(f'V0.5.1 unexpected source {p.name}: {old[:120]} count={s.count(old)}')
+              p.write_text(s.replace(old,new,1))
+          (src/'OneSweep.kt').write_text('''package com.selfiesweep.camera
+
+          import kotlin.math.abs
+
+          /** Left and right are the user's directions while looking at a mirrored front preview.
+           * The screen normal points back towards the user: positive heading is user's left.
+           * Reach each endpoint once; never demand a reverse pass to fill a gap.
+           */
+          class OneSweep {
+              var checkpoint=0
+                  private set
+              var speedLimit=38.0
+                  private set
+              private var origin:Pose?=null
+              private var left=true
+              private var previous:Pair<Pose,Long>?=null
+              private var pending:Double?=null
+              private var reached=false
+              private var furthest=0.0
+              private val angles=mutableListOf<Double>()
+              data class Guide(val offset:Double,val progress:Float,val ready:Boolean,val finished:Boolean,val speed:Double)
+              fun begin(p:Pose) { origin=p; aimLeft() }
+              fun aimLeft() { aim(true) }
+              fun aimRight() { aim(false) }
+              private fun aim(isLeft:Boolean) {
+                  left=isLeft; checkpoint=0; previous=null; pending=null; reached=false; furthest=0.0; angles.clear()
+              }
+              fun setExposure(seconds:Double?) {
+                  speedLimit=if(seconds!=null&&seconds.isFinite()&&seconds>0) (.8/seconds).coerceIn(8.0,38.0) else 38.0
+              }
+              fun advance():Boolean {
+                  pending?.let { angles.add(it);checkpoint++ }
+                  pending=null
+                  return reached
+              }
+              fun update(p:Pose,now:Long,canCapture:Boolean):Guide {
+                  val o=origin ?: return Guide(0.0,0f,false,false,0.0)
+                  val offset=SweepTracker.delta(p.heading,o.heading)
+                  val distance=offset*(if(left) 1 else -1)
+                  val old=previous; previous=p to now
+                  val dt=if(old==null) 0.0 else (now-old.second)/1000.0
+                  val speed=if(old==null||dt<=0||dt>0.5) 0.0 else abs(SweepTracker.delta(p.heading,old.first.heading))/dt
+                  val level=abs(p.elevation-o.elevation)<=18 && abs(SweepTracker.delta(p.tilt,o.tilt))<=18
+                  if(level) {
+                      furthest=maxOf(furthest,distance)
+                      if(distance>=34.0)reached=true
+                  }
+                  val fresh=angles.all { abs(it-distance)>=5.0 }
+                  val nearEndpoint=distance>=29.0
+                  val eligible=canCapture && pending==null && checkpoint<14 && level && distance in 4.0..48.0 && fresh
+                  // Prefer sharp frames; allow an endpoint attempt rather than ask for another sweep.
+                  val ready=eligible && (speed<=speedLimit*1.35 || nearEndpoint)
+                  if(ready)pending=distance
+                  val finished=reached && pending==null && !ready
+                  return Guide(offset,(furthest/34.0).toFloat().coerceIn(0f,1f),ready,finished,speed)
+              }
+          }
+          ''')
+          a=src/'MainActivity.kt'
+          edit(a,'private val tracker = GuidedSweep()','private val tracker = OneSweep()')
+          q=a.read_text()
+          start=q.index('        if (state != State.LEFT && state != State.RIGHT) return')
+          end=q.index('    private fun startCamera()',start)
+          q=q[:start]+'''        val active=state in listOf(State.LEFT,State.LEFT_SHOT,State.RIGHT,State.RIGHT_SHOT)
+                  if(!active)return
+                  val canCapture=state==State.LEFT||state==State.RIGHT
+                  val g=tracker.update(p,poseTime,canCapture)
+                  progress.progress=(g.progress*100).toInt()
+                  if(poseTime-lastMotionLog>=120) {
+                      lastMotionLog=poseTime
+                      trace("motion state=$state checkpoint=${tracker.checkpoint} pose=$p offset=${g.offset} speed=${g.speed} progress=${g.progress} ready=${g.ready}")
+                  }
+                  if(canCapture && g.ready) take(if(state==State.LEFT) State.LEFT_SHOT else State.RIGHT_SHOT)
+                  else if(canCapture && g.finished) finishSide(state==State.LEFT,generation)
+              }
+              private fun finishSide(left:Boolean,token:Long) {
+                  if(token!=generation||isDestroyed)return
+                  root.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                  if(left) {
+                      tracker.aimRight()
+                      change(State.RIGHT);progress.progress=0;timeout(State.RIGHT,token)
+                  } else {
+                      val dir=directory ?: return fail("Capture session unavailable.")
+                      process(dir,token)
+                  }
+              }
+          '''+q[end:]
+          a.write_text(q)
+          # Name files by unmirrored sensor direction for the existing alignment/ECC engine.
+          edit(a,'State.LEFT_SHOT->"left_${tracker.checkpoint+1}.jpg"','State.LEFT_SHOT->"right_${tracker.checkpoint+1}.jpg"')
+          edit(a,'State.RIGHT_SHOT->"right_${tracker.checkpoint+1}.jpg"','State.RIGHT_SHOT->"left_${tracker.checkpoint+1}.jpg"')
+          edit(a,'tracker.aim(SweepTracker.Direction.LEFT);change(State.LEFT);timeout(State.LEFT,token)','tracker.aimLeft();change(State.LEFT);timeout(State.LEFT,token)')
+          q=a.read_text()
+          start=q.index('                          State.LEFT_SHOT -> {') if '                          State.LEFT_SHOT -> {' in q else q.index('                    State.LEFT_SHOT -> {')
+          end=q.index('                          else -> Unit',start) if '                          else -> Unit' in q[start:] else q.index('                    else -> Unit',start)
+          q=q[:start]+'''                          State.LEFT_SHOT -> {
+                                          if(tracker.advance()) finishSide(true,token)
+                                          else {change(State.LEFT);timeout(State.LEFT,token)}
+                                      }
+                                      State.RIGHT_SHOT -> {
+                                          if(tracker.advance()) finishSide(false,token)
+                                          else {change(State.RIGHT);timeout(State.RIGHT,token)}
+                                      }
+          '''+q[end:]
+          a.write_text(q)
+          # No changing text, dots, or labels while acquiring frames. Preserve the camera viewport
+          # by keeping the shutter and progress row's space reserved. Back/cancel remains available.
+          edit(a,'guide.message=instruction.text.toString(); guide.invalidate()','''val capturing=next in listOf(State.CENTER,State.LEFT,State.LEFT_SHOT,State.RIGHT,State.RIGHT_SHOT)
+                  instruction.visibility=if(capturing||next==State.READY) View.GONE else View.VISIBLE
+                  if(capturing||next==State.READY)detail.visibility=View.GONE
+                  dots.visibility=View.GONE
+                  secondary.visibility=if(capturing) View.INVISIBLE else secondary.visibility
+                  guide.invalidate()''')
+          edit(a,'instruction.text="Hold your phone upright"; return','Toast.makeText(this,"Hold your phone upright",Toast.LENGTH_SHORT).show(); return')
+          edit(a,'instruction.text="Camera is getting ready…"; return','Toast.makeText(this,"Camera is getting ready…",Toast.LENGTH_SHORT).show(); return')
+          edit(a,'State.CENTER->"Hold still"','State.CENTER->""')
+          edit(a,'State.LEFT->"Sweep left"','State.LEFT->""')
+          edit(a,'State.LEFT_SHOT->"Slowly sweep left"','State.LEFT_SHOT->""')
+          edit(a,'State.RIGHT->"Sweep right"','State.RIGHT->""')
+          edit(a,'State.RIGHT_SHOT->"Slowly sweep right"','State.RIGHT_SHOT->""')
+          edit(a,'State.PROCESSING->"Creating your wide selfie…"','State.PROCESSING->"Processing…"')
+          edit(a,'var message=""','')
+          edit(a,'version=0.5.0-alpha','version=0.5.1-alpha')
+          g=root/'app/build.gradle.kts'
+          edit(g,'versionCode = 6','versionCode = 7')
+          edit(g,'versionName = "0.5.0-alpha"','versionName = "0.5.1-alpha"')
+          (root/'app/src/test/java/com/selfiesweep/camera/OneSweepTest.kt').write_text('''package com.selfiesweep.camera
+          import org.junit.Assert.*
+          import org.junit.Test
+          class OneSweepTest {
+              private fun p(h:Double)=Pose(h,0.0,0.0)
+              @Test fun mirroredLeftThenRightOnce() {
+                  val s=OneSweep();s.begin(p(0.0))
+                  assertFalse(s.update(p(-10.0),100,true).ready)
+                  assertTrue(s.update(p(10.0),600,true).ready);assertFalse(s.advance())
+                  assertTrue(s.update(p(22.0),1100,true).ready);assertFalse(s.advance())
+                  assertTrue(s.update(p(34.0),1600,true).ready);assertTrue(s.advance())
+                  s.aimRight()
+                  assertFalse(s.update(p(15.0),2100,true).ready)
+                  assertTrue(s.update(p(-10.0),2700,true).ready);assertFalse(s.advance())
+                  assertTrue(s.update(p(-34.0),3300,true).ready);assertTrue(s.advance())
+              }
+              @Test fun endpointDuringInFlightCapture() {
+                  val s=OneSweep();s.begin(p(0.0))
+                  assertTrue(s.update(p(15.0),100,true).ready)
+                  assertFalse(s.update(p(36.0),500,false).finished)
+                  assertTrue(s.advance())
+              }
+              @Test fun noReverseEvenWhenFramesMissed() {
+                  val s=OneSweep();s.begin(p(0.0))
+                  assertTrue(s.update(p(55.0),100,true).finished)
+              }
+              @Test fun progressDoesNotRegress() {
+                  val s=OneSweep();s.begin(p(0.0))
+                  val a=s.update(p(20.0),100,false)
+                  val b=s.update(p(12.0),200,false)
+                  assertEquals(a.progress,b.progress,0.001f)
+              }
+          }
+          ''')
+          print('V0.5.1 one-pass mirrored guidance and silent capture UI prepared')
+          PYTHON
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
