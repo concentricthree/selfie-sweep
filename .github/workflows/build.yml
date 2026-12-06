@@ -2515,7 +2515,7 @@ jobs:
           edit(gradle,'versionName = "0.6.1-alpha"','versionName = "0.6.2-alpha"')
           print('V0.6.2 native single-output YUV stream, same-stream preview and explicit fallback diagnostics prepared')
           PYTHON
-      - name: Apply V0.6.3 explicit capture policy and validated local seams
+      - name: Apply V0.6.4 stitching-only upgrade on proven V0.6.2 camera
         shell: bash
         run: |
           set -euo pipefail
@@ -2525,101 +2525,8 @@ jobs:
           src=root/'app/src/main/java/com/selfiesweep/camera'
           def edit(p,old,new):
               s=p.read_text()
-              if s.count(old)!=1: raise SystemExit(f'V0.6.3 unexpected source {p.name}: {old[:120]} count={s.count(old)}')
+              if s.count(old)!=1: raise SystemExit(f'V0.6.4 unexpected source {p.name}: {old[:120]} count={s.count(old)}')
               p.write_text(s.replace(old,new,1))
-          (src/'CapturePolicy.kt').write_text('''package com.selfiesweep.camera
-          object CapturePolicy {
-              enum class Route { NATIVE_YUV, CAMERAX_YUV, MANUAL_JPEG, ERROR }
-              fun first(manual:Boolean)=if(manual)Route.MANUAL_JPEG else Route.NATIVE_YUV
-              fun afterNativeFailure()=Route.CAMERAX_YUV
-              fun afterAnalysisFailure(physical:Boolean)=if(physical)Route.CAMERAX_YUV else Route.ERROR
-              fun canCapture(manual:Boolean,streamMode:Boolean,streamReady:Boolean)=
-                  if(manual)!streamMode else streamMode&&streamReady
-          }
-          ''')
-          a=src/'MainActivity.kt'
-          # A new preference makes the intended default unambiguous. No previous runtime failure flag may select JPEG.
-          a.write_text(a.read_text().replace('"compatibility_v062"','"manual_jpeg_v063"'))
-          edit(a,'preferFallback=preferFallback || prefs.getBoolean("manual_jpeg_v063",false)','preferFallback=prefs.getBoolean("manual_jpeg_v063",false)')
-          edit(a,'private var cameraEpoch = 0L','@Volatile private var cameraEpoch = 0L')
-          edit(a,'private var directSkipped=false','''private var directSkipped=false
-              private val startupFile by lazy { File(cacheDir,"camera-startup.txt") }
-              private fun startupDecision(message:String) {
-                  val line="${SystemClock.elapsedRealtime()}ms V0.6.3 epoch=$cameraEpoch $message"
-                  android.util.Log.i("SelfieSweep",line)
-                  runCatching {
-                      if(startupFile.length()>64000)startupFile.writeText("")
-                      startupFile.appendText(line+"\\n")
-                  }
-              }
-              private fun manualJpeg()=prefs.getBoolean("manual_jpeg_v063",false)''')
-          edit(a,a.read_text()[a.read_text().index('if(directSkipped||streamDisabled||preferFallback||prefs.getBoolean("manual_jpeg_v063",false)){'):a.read_text().index('startingCamera=true;streamReady=false',a.read_text().index('if(directSkipped||streamDisabled||preferFallback||prefs.getBoolean("manual_jpeg_v063",false)){'))].rstrip(),'''val route=CapturePolicy.first(manualJpeg())
-                  startupDecision("start requested route=$route sdk=${android.os.Build.VERSION.SDK_INT} model=${android.os.Build.MODEL}")
-                  if(route==CapturePolicy.Route.MANUAL_JPEG){
-                      preferFallback=true;startLegacyCamera();return
-                  }
-                  preferFallback=false;directSkipped=false;streamDisabled=false;physicalSkipped=false''')
-          edit(a,'cameraSummary=description;streamMode=true;streamReady=true;cameraStarted=true;startingCamera=false','cameraSummary=description;streamMode=true;streamReady=true;cameraStarted=true;startingCamera=false;startupDecision("ready $description")')
-          edit(a,'cameraAttempts.append("direct Camera2: ").append(reason).append("; ")','cameraAttempts.append("direct Camera2: ").append(reason).append("; ");startupDecision("native YUV failed: $reason; next=${CapturePolicy.afterNativeFailure()}")')
-          edit(a,'onReady={description->','onDecision={message->startupDecision(message)},\n                      onReady={description->')
-          edit(a,a.read_text()[a.read_text().index('if(streamDisabled||preferFallback||prefs.getBoolean("manual_jpeg_v063",false)){'):a.read_text().index('startingCamera=true;streamReady=false',a.read_text().index('if(streamDisabled||preferFallback||prefs.getBoolean("manual_jpeg_v063",false)){'))].rstrip(),'''if(manualJpeg()){
-                      preferFallback=true;startupDecision("manual JPEG requested");startLegacyCamera();return
-                  }
-                  preferFallback=false;streamDisabled=false
-                  startupDecision("attempt CameraX YUV physicalSkipped=$physicalSkipped")''')
-          edit(a,'val choice=physicalAttempt','val choice=physicalAttempt;startupDecision("CameraX YUV target physical=${choice?.physical ?: "logical"} size=${choice?.size}")')
-          edit(a,'val current=burst','val current=if(epoch==cameraEpoch)burst else null')
-          edit(a,'streamFrameSize="${image.width}x${image.height} crop=${image.cropRect}"','if(epoch==cameraEpoch)streamFrameSize="${image.width}x${image.height} crop=${image.cropRect}"')
-          edit(a,'streamFrameSeen=true','if(epoch==cameraEpoch)streamFrameSeen=true')
-          edit(a,'cameraSummary="continuous CameraX YUV physical=${choice?.physical ?: "logical"} zoom=$zoom frame=$streamFrameSize attempts=$cameraAttempts"','''cameraSummary="continuous CameraX YUV physical=${choice?.physical ?: "logical"} zoom=$zoom frame=$streamFrameSize attempts=$cameraAttempts"
-                                  startupDecision("ready $cameraSummary")''')
-          edit(a,a.read_text()[a.read_text().index('if(retryPhysical){physicalSkipped=true;startCamera()}'):a.read_text().index('else {streamDisabled=true;startLegacyCamera()}')+len('else {streamDisabled=true;startLegacyCamera()}')],'''startupDecision("CameraX YUV failed: $reason; next=${CapturePolicy.afterAnalysisFailure(retryPhysical)}")
-                  if(CapturePolicy.afterAnalysisFailure(retryPhysical)==CapturePolicy.Route.CAMERAX_YUV){
-                      physicalSkipped=true;startCameraXStream()
-                  }else{
-                      fail("Burst unavailable. Retry or select individual photos in Settings.")
-                  }''')
-          edit(a,'private fun startLegacyCamera() {','''private fun startLegacyCamera() {
-                  if(!manualJpeg()){
-                      startupDecision("blocked unexpected JPEG startup")
-                      fail("Burst not ready. Retry or select individual photos in Settings.");return
-                  }
-                  preferFallback=true
-                  startupDecision("starting user-selected individual JPEG mode")''')
-          edit(a,'cameraSummary="requested=0.7 selected=$requested actual=$actual min=${zoom?.minZoomRatio} max=${zoom?.maxZoomRatio} zoomResult=${status.exceptionOrNull()?.message ?: "ok"}"','''cameraSummary="manual JPEG selected=$requested actual=$actual min=${zoom?.minZoomRatio} max=${zoom?.maxZoomRatio} zoomResult=${status.exceptionOrNull()?.message ?: "ok"}"
-                          startupDecision("ready $cameraSummary")''')
-          edit(a,'if(state!=State.READY || exporting) return','''if(state!=State.READY || exporting) return
-                  if(!CapturePolicy.canCapture(manualJpeg(),streamMode,streamReady)){
-                      startupDecision("blocked shutter: manual=${manualJpeg()} streamMode=$streamMode streamReady=$streamReady")
-                      fail("Selected capture mode is not ready. Retry.");return
-                  }''')
-          edit(a,'private fun take(next: State) {','''private fun take(next: State) {
-                  if(!manualJpeg()){
-                      startupDecision("blocked individual JPEG in burst mode");fail("Burst interrupted. Retry.");return
-                  }''')
-          edit(a,'if(directBurst!=null)directSkipped=true else if(physicalAttempt!=null)physicalSkipped=true else streamDisabled=true','startupDecision("burst centre timeout: $cameraSummary")')
-          edit(a,'if(changed && state==State.READY){preferFallback=checked[1];streamDisabled=false;physicalSkipped=false;directSkipped=false;stopCamera();startCamera()}','''if(changed && state in listOf(State.READY,State.ERROR)){
-                              startupDecision("user changed capture mode manualJPEG=${checked[1]}")
-                              preferFallback=checked[1];streamDisabled=false;physicalSkipped=false;directSkipped=false
-                              stopCamera();change(State.LOADING);startCamera()
-                          }''')
-          edit(a,'.setTitle("Settings")','.setTitle("Settings — "+if(streamMode&&streamReady)"Burst active" else if(manualJpeg())"Individual photos" else "Burst not ready")')
-          edit(a,'val dir=lastDiagnostic ?: return@registerForActivityResult','''val dir=lastDiagnostic
-                  val startup=runCatching { startupFile.readText() }.getOrDefault("")''')
-          edit(a,'dir.listFiles()?.filter { it.isFile }','dir?.listFiles()?.filter { it.isFile }')
-          edit(a,'file.inputStream().use { it.copyTo(zip) }; zip.closeEntry()','''file.inputStream().use { it.copyTo(zip) }; zip.closeEntry()
-                              }
-                              if(startup.isNotBlank()){
-                                  zip.putNextEntry(java.util.zip.ZipEntry("camera-startup.txt"))
-                                  zip.write(startup.toByteArray(Charsets.UTF_8));zip.closeEntry()''')
-          edit(a,'if(lastDiagnostic!=null&&!exporting)exportDocument.launch("SelfieSweep-diagnostics.zip")','if((lastDiagnostic!=null||startupFile.isFile)&&!exporting)exportDocument.launch("SelfieSweep-diagnostics.zip")')
-          edit(a,'version=0.6.2-alpha','version=0.6.3-alpha')
-          n=src/'NativeBurst.kt'
-          edit(n,'private val onReady:(String)->Unit,','private val onDecision:(String)->Unit,\n              private val onReady:(String)->Unit,')
-          edit(n,'actual="";firstFrame=0;count=0;lastPreview=0;running=false','actual="";firstFrame=0;count=0;lastPreview=0;running=false\n                  onDecision("attempt native YUV $attempt")')
-          edit(n,'failures.add("$attempt: $reason")','failures.add("$attempt: $reason");onDecision("native YUV attempt failed $attempt: $reason")')
-          # Centre-only fallback stays labelled, not a purported successful stitch.
-          edit(a,'title.text=if(review) "Your wide selfie" else getString(R.string.app_name)','title.text=if(review) (if(centreOnly)"Centre photo only" else "Your wide selfie") else getString(R.string.app_name)')
           # Pure seam solver: invalid pixels are impassable; length is never an absolute rejection criterion.
           seam=src/'AdaptiveSeam.kt'
           edit(seam,'var prev=FloatArray(width){cost[it]}','var prev=FloatArray(width){if(cost[it].isFinite()&&cost[it]<10000f)cost[it] else Float.POSITIVE_INFINITY}')
@@ -2634,7 +2541,15 @@ jobs:
                   if(samples.isEmpty()||samples.any{!it.isFinite()||it<0})return false
                   val sorted=samples.sortedArray()
                   val p90=sorted[kotlin.math.ceil((sorted.size-1)*.9).toInt()]
-                  return samples.average()<=MAX_MEAN&&p90<=MAX_P90
+                  if(samples.average()>MAX_MEAN||p90>MAX_P90)return false
+                  val span=maxOf(1,samples.size/30)
+                  var total=0.0
+                  for(i in samples.indices){
+                      total+=samples[i]
+                      if(i>=span)total-=samples[i-span]
+                      if(i>=span-1&&total/span>24.0)return false
+                  }
+                  return true
               }
           }
           ''')
@@ -2665,14 +2580,21 @@ jobs:
                       }
                   }
                   val path=AdaptiveSeam.solve(raw,sw,sh) ?: return null
-                  if(strict&&!StitchQuality.accepts(FloatArray(sh){y->mismatch[y*sw+path.columns[y]]}))return null
+                  if(strict){
+                      val samples=FloatArray(sh){y->
+                          var sum=0f
+                          for(dx in -2..2)sum+=mismatch[y*sw+(path.columns[y]+dx).coerceIn(0,sw-1)]
+                          sum/5f
+                      }
+                      if(!StitchQuality.accepts(samples))return null
+                  }
                   return path''')
           edit(s,'val rect=Rect(x,0,band,sh)','val top=(sh*.175).toInt(); val rect=Rect(x,top,band,sh-2*top)')
-          edit(s,'if(Core.countNonZero(v)<band*sh*.45)return 100.0','if(Core.countNonZero(v)<band*rect.height*.35)return Double.POSITIVE_INFINITY')
-          edit(s,'return seamPath(ref,candidate,v,a.shift<0,m)?.meanCost ?: 100.0','return seamPath(ref,candidate,v,a.shift<0,m,top=top,fullHeight=sh)?.meanCost ?: Double.POSITIVE_INFINITY')
-          edit(s,'log("${file.name} seamCost=$seam")','log("${file.name} seamCost=$seam");require(seam.isFinite()){"No connected overlap path"}')
-          edit(s,'/ (1.0+it.seamCost/9.0) }.take(4)','/ (1.0+it.seamCost/5.0) }.take(6)')
-          edit(s,'/(1.0+(it.first.seamCost+it.second.seamCost)/18.0)','/(1.0+(it.first.seamCost+it.second.seamCost)/8.0)')
+          edit(s,'if(Core.countNonZero(v)<band*sh*.45)return 100.0','if(Core.countNonZero(v)<band*rect.height*.35)return 60.0')
+          edit(s,'return seamPath(ref,candidate,v,a.shift<0,m)?.meanCost ?: 100.0','return seamPath(ref,candidate,v,a.shift<0,m,top=top,fullHeight=sh)?.meanCost ?: 60.0')
+          edit(s,'log("${file.name} seamCost=$seam")','log("${file.name} seamCost=$seam"); // Final cropped seam, not this preliminary estimate, decides validity.')
+          edit(s,'/ (1.0+it.seamCost/9.0) }.take(4)','/ (1.0+min(it.seamCost,30.0)/15.0) }.take(6)')
+          edit(s,'/(1.0+(it.first.seamCost+it.second.seamCost)/18.0)','/(1.0+(min(it.first.seamCost,30.0)+min(it.second.seamCost,30.0))/30.0)')
           edit(s,'for((a,b) in pairs.take(5)) {','for((a,b) in pairs.take(10)) {')
           # Find the actual final crop before selecting seams. The original implementation
           # wrongly demanded valid seams in discarded top/bottom rows.
@@ -2775,30 +2697,13 @@ jobs:
               }
           '''+q[pos:]
           s.write_text(q)
+          a=src/'MainActivity.kt'
+          edit(a,'version=0.6.2-alpha','version=0.6.4-alpha')
+          edit(a,'title.text=if(review) "Your wide selfie" else getString(R.string.app_name)','title.text=if(review) (if(centreOnly)"Centre photo only" else "Your wide selfie") else getString(R.string.app_name)')
           g=root/'app/build.gradle.kts'
-          edit(g,'versionCode = 10','versionCode = 11')
-          edit(g,'versionName = "0.6.2-alpha"','versionName = "0.6.3-alpha"')
+          edit(g,'versionCode = 10','versionCode = 12')
+          edit(g,'versionName = "0.6.2-alpha"','versionName = "0.6.4-alpha"')
           tests=root/'app/src/test/java/com/selfiesweep/camera'
-          (tests/'CapturePolicyTest.kt').write_text('''package com.selfiesweep.camera
-          import org.junit.Assert.*
-          import org.junit.Test
-          class CapturePolicyTest {
-              @Test fun defaultCannotSelectIndividualPhotos() {
-                  assertEquals(CapturePolicy.Route.NATIVE_YUV,CapturePolicy.first(false))
-                  assertEquals(CapturePolicy.Route.CAMERAX_YUV,CapturePolicy.afterNativeFailure())
-                  assertEquals(CapturePolicy.Route.CAMERAX_YUV,CapturePolicy.afterAnalysisFailure(true))
-                  assertEquals(CapturePolicy.Route.ERROR,CapturePolicy.afterAnalysisFailure(false))
-                  assertFalse(CapturePolicy.canCapture(false,false,true))
-                  assertFalse(CapturePolicy.canCapture(false,true,false))
-                  assertTrue(CapturePolicy.canCapture(false,true,true))
-              }
-              @Test fun jpegRequiresManualSelection() {
-                  assertEquals(CapturePolicy.Route.MANUAL_JPEG,CapturePolicy.first(true))
-                  assertTrue(CapturePolicy.canCapture(true,false,false))
-                  assertFalse(CapturePolicy.canCapture(true,true,true))
-              }
-          }
-          ''')
           (tests/'QualityGateTest.kt').write_text('''package com.selfiesweep.camera
           import org.junit.Assert.*
           import org.junit.Test
@@ -2812,6 +2717,9 @@ jobs:
                   for(i in 2000 until 2005)x[i]=Float.POSITIVE_INFINITY
                   assertNull(AdaptiveSeam.solve(x,5,600))
               }
+              @Test fun rejectsShortLocalDefectEvenIfGlobalMeanIsLow() {
+                  assertFalse(StitchQuality.accepts(FloatArray(600){if(it in 200 until 220)35f else 4f}))
+              }
               @Test fun qualityRejectsHighMismatchAndLocalDefects() {
                   assertTrue(StitchQuality.accepts(FloatArray(600){6f}))
                   assertFalse(StitchQuality.accepts(FloatArray(600){18f}))
@@ -2820,7 +2728,7 @@ jobs:
               }
           }
           ''')
-          print('V0.6.3 explicit camera route, auditable startup, crop-aware valid seams, local flow and quality gates prepared')
+          print('V0.6.4: original V0.6.2 camera retained, crop-aware local correction and neighbourhood seam gate applied')
           PYTHON
       - uses: actions/setup-java@v5
         with:
