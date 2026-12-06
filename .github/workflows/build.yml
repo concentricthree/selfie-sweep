@@ -839,7 +839,8 @@ jobs:
               private File pendingFile;
               private long serial;
               private long lastTimestamp;
-              private boolean centreDone;
+              private boolean pendingCentre;
+              private boolean colourLocked;
               private final StringBuilder attempts=new StringBuilder();
               public WideCamera(Context context,TextureView view,Listener listener) {
                   this.context=context;this.view=view;this.listener=listener;
@@ -980,12 +981,18 @@ jobs:
                           public void onConfigured(CameraCaptureSession s){
                               if(closed||token!=epoch){s.close();return;}
                               session=s;
+                              final long previewStarted=SystemClock.elapsedRealtime();
                               try{
                                   CaptureRequest.Builder b=builder(current,CameraDevice.TEMPLATE_PREVIEW,mode);
                                   b.addTarget(surface);controls(b,mode,false);
                                   s.setRepeatingRequest(b.build(),new CameraCaptureSession.CaptureCallback(){
                                       public void onCaptureCompleted(CameraCaptureSession ss,CaptureRequest rq,TotalCaptureResult result){
                                           if(closed||token!=epoch||ready)return;
+                                          Integer ae=result.get(CaptureResult.CONTROL_AE_STATE);
+                                          Integer awb=result.get(CaptureResult.CONTROL_AWB_STATE);
+                                          boolean exposureReady=ae==null||ae==CaptureResult.CONTROL_AE_STATE_CONVERGED||ae==CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED||ae==CaptureResult.CONTROL_AE_STATE_LOCKED;
+                                          boolean colourReady=awb==null||awb==CaptureResult.CONTROL_AWB_STATE_CONVERGED||awb==CaptureResult.CONTROL_AWB_STATE_LOCKED;
+                                          if(!(exposureReady&&colourReady)&&SystemClock.elapsedRealtime()-previewStarted<1500)return;
                                           ready=true;
                                           listener.ready(mode.label()+" actualZoom="+(Build.VERSION.SDK_INT>=30?result.get(CaptureResult.CONTROL_ZOOM_RATIO):"unknown")+" crop="+result.get(CaptureResult.SCALER_CROP_REGION)+" activePhysical="+result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)+" failedAttempts="+attempts);
                                       }
@@ -1005,6 +1012,7 @@ jobs:
                   b.set(CaptureRequest.CONTROL_MODE,CaptureRequest.CONTROL_MODE_AUTO);
                   b.set(CaptureRequest.CONTROL_AE_MODE,CaptureRequest.CONTROL_AE_MODE_ON);
                   b.set(CaptureRequest.CONTROL_AWB_MODE,CaptureRequest.CONTROL_AWB_MODE_AUTO);
+                  if(Boolean.TRUE.equals(c.get(CameraCharacteristics.CONTROL_AWB_LOCK_AVAILABLE)))b.set(CaptureRequest.CONTROL_AWB_LOCK,colourLocked&&!centre);
                   if(contains(c.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES),CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE))
                       b.set(CaptureRequest.CONTROL_AF_MODE,CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
                   if(Build.VERSION.SDK_INT>=30&&mode.physical==null&&c.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)!=null)
@@ -1022,7 +1030,8 @@ jobs:
               }
               public void capture(File file,boolean centre,Shot callback){
                   if(!isReady()||pending!=null){callback.complete("Camera not ready");return;}
-                  if(centre)centreDone=false;
+                  if(centre)colourLocked=false;
+                  pendingCentre=centre;
                   pending=callback;pendingFile=file;long shot=++serial;int token=epoch;
                   lastTimestamp=0;
                   try{
@@ -1047,7 +1056,8 @@ jobs:
                   byte[] data;
                   try(Image image=r.acquireNextImage()){
                       if(image==null||pending==null)return;
-                      if(lastTimestamp!=0&&image.getTimestamp()!=lastTimestamp)return;
+                      // Physical-stream timestamps may use a different sensor clock. There is only one outstanding still request.
+                          if(selected.physical==null&&lastTimestamp!=0&&image.getTimestamp()!=lastTimestamp)return;
                       ByteBuffer buf=image.getPlanes()[0].getBuffer();data=new byte[buf.remaining()];buf.get(data);
                   }catch(Exception ex){finish(ex.toString());return;}
                   final File file=pendingFile;final long shot=serial;
@@ -1066,10 +1076,17 @@ jobs:
               }
               private void finish(String error){
                   Shot cb=pending;pending=null;pendingFile=null;
+                  if(cb!=null&&error==null&&pendingCentre&&isReady()){
+                      colourLocked=true;
+                      try{
+                          CaptureRequest.Builder b=builder(device,CameraDevice.TEMPLATE_PREVIEW,selected);
+                          b.addTarget(surface);controls(b,selected,false);session.setRepeatingRequest(b.build(),null,main);
+                      }catch(Exception ex){colourLocked=false;}
+                  }
                   if(cb!=null)cb.complete(error);
               }
               private void releaseCamera(){
-                  epoch++;ready=false;
+                  epoch++;ready=false;colourLocked=false;
                   pending=null;pendingFile=null;
                   if(session!=null){session.close();session=null;}
                   if(device!=null){device.close();device=null;}
@@ -1097,7 +1114,7 @@ jobs:
               private val prefs by lazy { getSharedPreferences("selfie_settings",MODE_PRIVATE) }''')
           edit(a,'super.onResume(); pose = null','super.onResume(); foreground=true; pose = null')
           edit(a,'rotation?.let { sensors.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }','''rotation?.let { sensors.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
-                  preferFallback=prefs.getBoolean("compatibility",false)
+                  preferFallback=preferFallback || prefs.getBoolean("compatibility",false)
                   if(!cameraStarted && !startingCamera && state in listOf(State.READY,State.LOADING)) startCamera()''')
           edit(a,'sensors.unregisterListener(this)','sensors.unregisterListener(this); foreground=false')
           edit(a,'super.onPause()','stopCamera(); super.onPause()')
@@ -1111,6 +1128,7 @@ jobs:
           fallback=fallback.replace('if (isDestroyed) return@addListener','if (isDestroyed || !foreground || cameraEpoch!=epoch) return@addListener')
           fallback=fallback.replace('if(isDestroyed || capture!==shot) return@addListener','if(isDestroyed || !foreground || cameraEpoch!=epoch || capture!==shot) return@addListener')
           fallback=fallback.replace('cameraStarted=true; change(State.READY)','cameraStarted=true; startingCamera=false; change(State.READY)')
+          fallback=fallback.replace('.7f.coerceIn(zoom.minZoomRatio,zoom.maxZoomRatio)','zoom.minZoomRatio')
           fallback=fallback.replace('cameraStarted=false; capture=null; fail','cameraStarted=false; startingCamera=false; capture=null; fail')
           q=q[:start]+'''    private fun startCamera() {
                   if(isDestroyed || !engineReady || rotation==null || !foreground) return
@@ -1132,11 +1150,11 @@ jobs:
                       override fun unavailable(reason:String) {
                           if(isDestroyed || !foreground || cameraEpoch!=epoch)return
                           cameraSummary=reason
-                          nativeCamera?.close();nativeCamera=null
+                          nativeCamera?.close();nativeCamera=null;cameraStarted=false
                           if(state in listOf(State.CENTER,State.LEFT,State.LEFT_SHOT,State.RIGHT,State.RIGHT_SHOT)){
                               preferFallback=true;fail("Camera interrupted. Retake with compatibility camera.");return
                           }
-                          startFallback(epoch)
+                          startingCamera=true;change(State.LOADING);startFallback(epoch)
                       }
                   })
                   nativeCamera=engine;engine.start()
@@ -1279,6 +1297,7 @@ jobs:
                   detail.visibility=if(detail.text.isNotEmpty()) View.VISIBLE else View.GONE''')
           edit(a,'if(outcome.isSuccess) { saved=true;','if(outcome.isSuccess) { savedUri=outcome.getOrNull(); saved=true;')
           edit(a,'photo.setImageDrawable(null); result?.recycle(); result=null; saved=false','photo.setImageDrawable(null); result?.recycle(); result=null; saved=false; savedUri=null; centreOnly=false')
+          edit(a,'        startCamera()\n    }\n    private fun fail(message:String)', '        stopCamera(); change(State.LOADING); startCamera()\n    }\n    private fun fail(message:String)')
           # Provide a clearly labelled, unextended centre image if alignment fails.
           edit(a,'val outcome=runCatching { Stitcher.stitchCandidates(dir,logger) }','''val wide=runCatching { Stitcher.stitchCandidates(dir,logger) }
                       val wasCentreOnly=wide.isFailure
