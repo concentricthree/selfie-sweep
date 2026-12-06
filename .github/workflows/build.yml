@@ -1453,8 +1453,10 @@ jobs:
           edit(a,'State.RIGHT_SHOT->"right_${tracker.checkpoint+1}.jpg"','State.RIGHT_SHOT->"left_${tracker.checkpoint+1}.jpg"')
           edit(a,'tracker.aim(SweepTracker.Direction.LEFT);change(State.LEFT);timeout(State.LEFT,token)','tracker.aimLeft();change(State.LEFT);timeout(State.LEFT,token)')
           q=a.read_text()
-          start=q.index('                          State.LEFT_SHOT -> {') if '                          State.LEFT_SHOT -> {' in q else q.index('                    State.LEFT_SHOT -> {')
-          end=q.index('                          else -> Unit',start) if '                          else -> Unit' in q[start:] else q.index('                    else -> Unit',start)
+          start=q.index('State.LEFT_SHOT -> {',q.index('    private fun take(next: State)'))
+          start=q.rfind('\n',0,start)+1
+          end=q.index('else -> Unit',start)
+          end=q.rfind('\n',0,end)+1
           q=q[:start]+'''                          State.LEFT_SHOT -> {
                                           if(tracker.advance()) finishSide(true,token)
                                           else {change(State.LEFT);timeout(State.LEFT,token)}
